@@ -25,11 +25,15 @@ pub fn run() -> eframe::Result {
     if tray::reopen() {
         return Ok(());
     }
-    let window = std::env::var_os("LOCALAPPDATA")
-        .map(|root| settings::Window::load(&PathBuf::from(root).join("RustProxy")))
+    let (window, settings) = std::env::var_os("LOCALAPPDATA")
+        .map(|root| {
+            let dir = PathBuf::from(root).join("RustProxy");
+            (settings::Window::load(&dir), settings::Settings::load(&dir))
+        })
         .unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_active(!settings.silent_start)
             .with_icon(design::app_icon())
             .with_inner_size(window.size)
             .with_min_inner_size(settings::Window::MIN),
@@ -74,7 +78,7 @@ pub fn run() -> eframe::Result {
                 s.text_styles
                     .insert(egui::TextStyle::Heading, design::heading(21.));
             });
-            Ok(match App::new(window, cc) {
+            Ok(match App::new(window, settings, cc) {
                 Ok(a) => {
                     a.settings.apply(&cc.egui_ctx);
                     Box::new(a) as Box<dyn eframe::App>
@@ -171,7 +175,11 @@ impl Drop for App {
     }
 }
 impl App {
-    fn new(window: settings::Window, cc: &eframe::CreationContext<'_>) -> anyhow::Result<Self> {
+    fn new(
+        window: settings::Window,
+        settings: settings::Settings,
+        cc: &eframe::CreationContext<'_>,
+    ) -> anyhow::Result<Self> {
         use anyhow::Context;
         let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("无法定位用户目录")?)
             .join("RustProxy");
@@ -196,8 +204,7 @@ impl App {
             ..Default::default()
         };
         let exe = std::env::current_exe()?.with_file_name("mihomo.exe");
-        let settings = settings::Settings::load(&dir);
-        let status = tray::install(cc, !settings.exit_on_close, tx.clone());
+        let status = tray::install(cc, &settings, tx.clone(), window.position);
         let thread = {
             let dir = dir.clone();
             let s = s.clone();
@@ -308,11 +315,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         // Apply after the initial client size. On Windows setting both in the
         // builder can leave the normal dimensions on a maximized window.
-        if std::mem::take(&mut self.maximize_on_start) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-        } else {
-            let zoom = ctx.zoom_factor();
-            ctx.input(|i| self.window.observe(i.viewport(), zoom));
+        if !tray::silent() {
+            if std::mem::take(&mut self.maximize_on_start) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            } else {
+                let zoom = ctx.zoom_factor();
+                ctx.input(|i| self.window.observe(i.viewport(), zoom));
+            }
         }
         self.busy |= tray::pending();
         while let Ok(e) = self.rx.try_recv() {

@@ -20,6 +20,7 @@ const CALLBACK: u32 = WM_APP + 471;
 const OPEN: u32 = WM_APP + 472;
 const EXIT: u32 = WM_APP + 473;
 const UPDATE: u32 = WM_APP + 474;
+const HIDE_INITIAL: u32 = WM_APP + 475;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 #[derive(Default, Clone, Copy, PartialEq)]
 struct View {
@@ -42,6 +43,7 @@ impl View {
     }
 }
 thread_local! {
+    static SILENT: Cell<bool> = const { Cell::new(false) };
     static ENABLED: Cell<bool> = const { Cell::new(true) };
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
     static VIEW: Cell<View> = Cell::default();
@@ -121,18 +123,22 @@ pub fn reopen() -> bool {
                 return false;
             }
             if !GetPropW(h, key.as_ptr()).is_null() {
-                return PostMessageW(h, OPEN, 0, 0) != 0;
+                return std::env::args_os()
+                    .nth(1)
+                    .is_some_and(|arg| arg == "--autostart")
+                    || PostMessageW(h, OPEN, 0, 0) != 0;
             }
         }
     }
 }
 pub fn install(
     cc: &eframe::CreationContext<'_>,
-    enabled: bool,
+    settings: &super::settings::Settings,
     commands: std::sync::mpsc::Sender<Action>,
+    position: Option<[i32; 2]>,
 ) -> impl FnMut(&State, bool) + Send + use<> {
-    set_enabled(enabled);
-    let h = attach(cc) as usize;
+    set_enabled(!settings.exit_on_close);
+    let h = attach(cc, position, settings.silent_start) as usize;
     let (tx, rx) = std::sync::mpsc::channel();
     COMMANDS.with(|c| {
         let _ = c.set(commands);
@@ -148,7 +154,10 @@ pub fn install(
         }
     }
 }
-fn attach(cc: &eframe::CreationContext<'_>) -> HWND {
+pub fn silent() -> bool {
+    SILENT.get()
+}
+fn attach(cc: &eframe::CreationContext<'_>, position: Option<[i32; 2]>, silent: bool) -> HWND {
     let Ok(handle) = cc.window_handle() else {
         return null_mut();
     };
@@ -156,16 +165,65 @@ fn attach(cc: &eframe::CreationContext<'_>) -> HWND {
         return null_mut();
     };
     let h = win.hwnd.get() as HWND;
+    if let Some(pos) = position {
+        restore_position(h, pos);
+    }
     unsafe {
         let restart = RegisterWindowMessageW(w!("TaskbarCreated"));
         if restart != 0 && SetWindowSubclass(h, Some(proc), 1, restart as usize) != 0 {
             WINDOW.set(h);
             SetPropW(h, marker().as_ptr(), h);
-            icon(h, NIM_ADD);
+            SILENT.set(icon(h, NIM_ADD) && silent);
+            if self::silent() {
+                cloak(h, true);
+            }
             return h;
         }
     }
     null_mut()
+}
+// Move before the first frame and before maximizing. Physical coordinates avoid
+// applying the primary display's scale to a window on another monitor.
+fn restore_position(h: HWND, [x, y]: [i32; 2]) {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe {
+        let mut frame: RECT = std::mem::zeroed();
+        if GetWindowRect(h, &mut frame) == 0 {
+            return;
+        }
+        let title = RECT {
+            left: x,
+            top: y,
+            right: x.saturating_add(frame.right - frame.left),
+            bottom: y.saturating_add(32),
+        };
+        let monitor = MonitorFromRect(&title, MONITOR_DEFAULTTONULL);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of_val(&info) as u32;
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        let work = info.rcWork;
+        // Keep Windows' default placement if the title bar is inaccessible.
+        if title.right.min(work.right).saturating_sub(x.max(work.left)) < 128
+            || title
+                .bottom
+                .min(work.bottom)
+                .saturating_sub(y.max(work.top))
+                < 16
+        {
+            return;
+        }
+        SetWindowPos(
+            h,
+            null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 fn icon(h: HWND, op: u32) -> bool {
     unsafe {
@@ -213,7 +271,18 @@ fn icon(h: HWND, op: u32) -> bool {
         ok
     }
 }
+// Keep the initial ShowWindow call out of the compositor until it can be hidden.
+fn cloak(h: HWND, enabled: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let value = i32::from(enabled);
+    unsafe {
+        DwmSetWindowAttribute(h, DWMWA_CLOAK as u32, std::ptr::from_ref(&value).cast(), 4);
+    }
+}
 fn show(h: HWND) {
+    if SILENT.replace(false) {
+        cloak(h, false);
+    }
     unsafe {
         ShowWindow(
             h,
@@ -258,6 +327,15 @@ unsafe extern "system" fn proc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            // eframe calls ShowWindow after painting. Hide after the transition,
+            // unless an explicit open already arrived from the tray.
+            WM_SHOWWINDOW | WM_WINDOWPOSCHANGED if silent() && IsWindowVisible(h) != 0 => {
+                PostMessageW(h, HIDE_INITIAL, 0, 0);
+            }
+            HIDE_INITIAL if silent() => {
+                ShowWindow(h, SW_HIDE);
+                return 0;
+            }
             UPDATE => {
                 UPDATES.with(|c| {
                     if let Some(rx) = c.get() {
@@ -292,6 +370,10 @@ unsafe extern "system" fn proc(
                 return 0;
             }
             EXIT => {
+                if IsWindowVisible(h) == 0 {
+                    cloak(h, true);
+                }
+                SILENT.set(false);
                 ShowWindow(h, SW_SHOWNA);
                 return DefSubclassProc(h, WM_CLOSE, 0, 0);
             }

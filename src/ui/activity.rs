@@ -16,7 +16,7 @@ pub(super) struct Panel {
     level: usize,
     paused: Option<Arc<String>>,
     order: usize,
-    traffic_feed: Option<String>,
+    traffic_feed: String,
 }
 fn size(n: u64) -> String {
     let mut value = n as f64;
@@ -63,14 +63,10 @@ impl Panel {
                     .iter()
                     .map(|f| (f.traffic_id(), &f.name))
                     .collect();
-                if self
-                    .traffic_feed
-                    .as_ref()
-                    .is_none_or(|id| !id.is_empty() && !feeds.iter().any(|(key, _)| key == id))
-                {
-                    self.traffic_feed = feeds.first().map(|(key, _)| key.clone());
+                let selected = &mut self.traffic_feed;
+                if !feeds.iter().any(|(key, _)| key == selected) {
+                    selected.clear();
                 }
-                let selected = self.traffic_feed.get_or_insert_default();
                 let global = "全部流量（含直连）";
                 ComboBox::from_label("统计范围")
                     .selected_text(
@@ -80,10 +76,10 @@ impl Panel {
                             .map_or(global, |(_, name)| name.as_str()),
                     )
                     .show_ui(ui, |ui| {
+                        ui.selectable_value(selected, String::new(), global);
                         for (id, name) in feeds {
                             ui.selectable_value(selected, id, name.as_str());
                         }
-                        ui.selectable_value(selected, String::new(), global);
                     });
                 if !v.disk_error.is_empty() {
                     ui.colored_label(ui.visuals().error_fg_color, &v.disk_error);

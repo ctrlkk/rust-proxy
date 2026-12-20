@@ -11,12 +11,16 @@ use std::{fs, path::Path};
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
 pub(super) struct Window {
     pub size: [f32; 2],
+    /// Outer frame origin in physical virtual-desktop pixels (may be negative).
+    #[serde(default)]
+    pub position: Option<[i32; 2]>,
     pub maximized: bool,
 }
 impl Default for Window {
     fn default() -> Self {
         Self {
             size: [900., 560.],
+            position: None,
             maximized: false,
         }
     }
@@ -51,6 +55,14 @@ impl Window {
             let size = (rect.size() * zoom).round().into();
             let normal = Self {
                 size,
+                position: view
+                    .outer_rect
+                    .zip(view.native_pixels_per_point)
+                    .map(|(outer, dpi)| {
+                        let point = outer.min * (dpi * zoom);
+                        [point.x.round() as i32, point.y.round() as i32]
+                    })
+                    .or(self.position),
                 maximized: false,
             };
             if normal.valid() {
@@ -76,6 +88,9 @@ pub struct Settings {
     network: Option<profile::Network>,
     theme: Theme,
     pub(super) exit_on_close: bool,
+    pub(super) silent_start: bool,
+    #[serde(skip)]
+    startup: Option<bool>,
     #[serde(skip)]
     feedback: Option<Result<String, String>>,
 }
@@ -144,6 +159,30 @@ impl Settings {
             if old != self.theme {
                 self.persist(ui.ctx(),dir);
             }
+            });
+            card(ui).show(ui,|ui|{
+                ui.set_width(ui.available_width());
+                ui.strong("启动");
+                if self.startup.is_none() {
+                    match platform::startup::configure(None) {
+                        Ok(on) => self.startup = Some(on),
+                        Err(e) => {
+                            ui.colored_label(ui.visuals().error_fg_color,format!("读取启动项失败：{e}"));
+                        }
+                    }
+                }
+                if let Some(mut on) = self.startup
+                    && super::design::switch(ui,ui.id().with("startup"),"开机自启动",&mut on).changed() {
+                    match platform::startup::configure(Some(on)) {
+                        Ok(saved) => self.startup = Some(saved),
+                        Err(e) => self.feedback = Some(Err(format!("启动项设置失败：{e}"))),
+                    }
+                }
+                ui.weak("登录当前 Windows 账户时自动启动 Rust Proxy。");
+                if super::design::switch(ui,ui.id().with("silent"),"静默启动",&mut self.silent_start).changed() {
+                    self.persist(ui.ctx(),dir);
+                }
+                ui.weak("启动时只显示托盘图标。点击图标或再次运行程序可打开主窗口。");
             });
             card(ui).show(ui,|ui|{
                 ui.set_width(ui.available_width());
@@ -239,7 +278,19 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let mut window = Window::load(temp.path());
         assert_eq!(window, Window::default());
+        fs::write(
+            temp.path().join("window.json"),
+            r#"{"size":[800,530],"maximized":false}"#,
+        )?;
+        let old = Window::load(temp.path());
+        assert_eq!(old.position, None);
+        assert_eq!(old.size, [800., 530.]);
         let mut v = egui::ViewportInfo {
+            native_pixels_per_point: Some(1.5),
+            outer_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(-640., 80.),
+                egui::vec2(816., 560.),
+            )),
             inner_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(800., 520.),
@@ -247,6 +298,7 @@ mod tests {
             ..Default::default()
         };
         window.observe(&v, 1.25);
+        v.outer_rect = Some(egui::Rect::ZERO);
         v.maximized = Some(true);
         window.observe(&v, 1.);
         v.maximized = Some(false);
@@ -257,6 +309,7 @@ mod tests {
             Window::load(temp.path()),
             Window {
                 size: [1000., 650.],
+                position: Some([-1200, 150]),
                 maximized: true
             }
         );
@@ -276,6 +329,8 @@ mod tests {
         let mut settings = Settings::load(dir);
         assert!(settings.theme == Theme::System);
         assert!(!settings.exit_on_close);
+        assert!(!settings.silent_start);
+        settings.silent_start = true;
         settings.exit_on_close = true;
         for theme in [Theme::Dark, Theme::Light, Theme::System] {
             settings.theme = theme;
@@ -283,6 +338,7 @@ mod tests {
             let loaded = Settings::load(dir);
             assert!(loaded.theme == theme);
             assert!(loaded.exit_on_close);
+            assert!(loaded.silent_start);
             loaded.apply(&ctx);
             if theme != Theme::System {
                 assert_eq!(ctx.style().visuals.dark_mode, theme == Theme::Dark)

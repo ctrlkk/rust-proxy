@@ -15,6 +15,7 @@ use windows_sys::Win32::{
     UI::Shell::IsUserAnAdmin,
 };
 use winreg::{RegKey, enums::*};
+pub mod startup;
 
 pub fn admin() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
