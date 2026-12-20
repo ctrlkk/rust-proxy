@@ -137,7 +137,7 @@ impl App {
             ui.heading(RichText::new(self.page.title()).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.page == Page::Home && self.s.running {
-                    let speed = self.s.monitor.lock().unwrap().speed;
+                    let speed = self.s.monitor.lock().unwrap().global.speed;
                     ui.colored_label(
                         accent(ui.visuals().dark_mode),
                         super::activity::rates(speed),

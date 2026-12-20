@@ -16,6 +16,7 @@ pub(super) struct Panel {
     level: usize,
     paused: Option<Arc<String>>,
     order: usize,
+    traffic_feed: Option<String>,
 }
 fn size(n: u64) -> String {
     let mut value = n as f64;
@@ -55,7 +56,55 @@ impl Panel {
         match page {
             Page::Connections => self.connections(ui, &v, s.running),
             Page::Logs => self.logs(ui, &v),
-            Page::Traffic => traffic(ui, &v, s.running),
+            Page::Traffic => {
+                let feeds: Vec<_> = s
+                    .profile
+                    .subscriptions
+                    .iter()
+                    .map(|f| (f.traffic_id(), &f.name))
+                    .collect();
+                if self
+                    .traffic_feed
+                    .as_ref()
+                    .is_none_or(|id| !id.is_empty() && !feeds.iter().any(|(key, _)| key == id))
+                {
+                    self.traffic_feed = feeds.first().map(|(key, _)| key.clone());
+                }
+                let selected = self.traffic_feed.get_or_insert_default();
+                let global = "全部流量（含直连）";
+                ComboBox::from_label("统计范围")
+                    .selected_text(
+                        feeds
+                            .iter()
+                            .find(|(id, _)| id == selected)
+                            .map_or(global, |(_, name)| name.as_str()),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (id, name) in feeds {
+                            ui.selectable_value(selected, id, name.as_str());
+                        }
+                        ui.selectable_value(selected, String::new(), global);
+                    });
+                if !v.disk_error.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, &v.disk_error);
+                }
+                if selected.is_empty() {
+                    traffic(ui, &v.global, s.running);
+                } else {
+                    if v.usage_error {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            "服务未返回连接用量，请更新并重启服务。",
+                        );
+                    }
+                    ui.weak("本机按活动连接估算，排除直连。短连接和断开前的流量可能漏计，未计入节点倍率及协议开销。");
+                    traffic(
+                        ui,
+                        v.feeds.get(selected).unwrap_or(&monitor::Usage::default()),
+                        s.running,
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -246,7 +295,7 @@ impl Panel {
             });
     }
 }
-fn traffic(ui: &mut Ui, v: &Display, running: bool) {
+fn traffic(ui: &mut Ui, v: &monitor::Usage, running: bool) {
     let day = monitor::today();
     let today = v.days.get(&day).copied().unwrap_or_default();
     let month = v
@@ -259,9 +308,6 @@ fn traffic(ui: &mut Ui, v: &Display, running: bool) {
     let down = accent(ui.visuals().dark_mode);
     let up = pair(ui.visuals().dark_mode, 0x486ace, 0x91adff);
     ScrollArea::vertical().show(ui, |ui| {
-        if !v.disk_error.is_empty() {
-            ui.colored_label(ui.visuals().error_fg_color, &v.disk_error);
-        }
         card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -319,19 +365,20 @@ fn traffic(ui: &mut Ui, v: &Display, running: bool) {
                 ("本月", month),
                 ("累计", all),
             ] {
-                ui.columns(3, |cols| {
+                ui.columns(4, |cols| {
                     cols[0].strong(name);
                     cols[1].colored_label(down, format!("↓ {}", size(bytes[0])));
                     cols[2].colored_label(up, format!("↑ {}", size(bytes[1])));
+                    cols[3].strong(format!("合计 {}", size(bytes[0].saturating_add(bytes[1]))));
                 });
             }
         });
-        ui.weak("按本机日期统计经过 Mihomo 的流量，含直连；与订阅服务商计费可能不同。");
-        ui.strong("每日用量");
+        ui.strong("每日用量（本机日期）");
         for (day, &bytes) in v.days.iter().rev() {
             ui.horizontal(|ui| {
                 ui.label(day);
                 ui.label(totals(bytes));
+                ui.strong(format!("合计 {}", size(bytes[0].saturating_add(bytes[1]))));
             });
         }
     });

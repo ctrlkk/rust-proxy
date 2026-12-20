@@ -36,6 +36,11 @@ fn parse(body: &str) -> Result<Y> {
 }
 
 impl Feed {
+    pub fn traffic_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(self.url.as_bytes()))
+    }
+
     fn new(name: String, url: String, body: String) -> Result<Self> {
         let y = parse(&body)?;
         let nodes = y["proxies"].as_sequence().map_or(0, Vec::len);
@@ -111,6 +116,40 @@ impl Feed {
 }
 
 impl Profile {
+    pub fn traffic_owners(&self) -> std::collections::HashMap<(bool, String), String> {
+        let mut owners = std::collections::HashMap::new();
+        for (i, f) in self.subscriptions.iter().enumerate() {
+            if i != 0 && !f.enabled {
+                continue;
+            }
+            let Ok(y) = parse(&f.body) else { continue };
+            let prefix = if i == 0 {
+                String::new()
+            } else {
+                format!("[{}] ", f.name)
+            };
+            let id = f.traffic_id();
+            for node in y["proxies"].as_sequence().into_iter().flatten() {
+                if matches!(
+                    node["type"].as_str(),
+                    Some("direct" | "reject" | "reject-drop" | "pass" | "dns")
+                ) || (i != 0 && !node["dialer-proxy"].is_null())
+                {
+                    continue;
+                }
+                if let Some(name) = node["name"].as_str() {
+                    owners.insert((false, format!("{prefix}{name}")), id.clone());
+                }
+            }
+            if let Some(providers) = y["proxy-providers"].as_mapping() {
+                for name in providers.keys().filter_map(Y::as_str) {
+                    owners.insert((true, format!("{prefix}{name}")), id.clone());
+                }
+            }
+        }
+        owners
+    }
+
     pub fn restore_feeds(&mut self) -> Result<()> {
         // Reopen the last validated result without executing JS during GUI startup.
         if !self.subscriptions.is_empty()

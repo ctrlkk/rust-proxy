@@ -238,6 +238,7 @@ pub fn run_with_status(
     let path = dir.join("profile.json");
     let mut core: Option<Core> = None;
     let mut meter = monitor::Meter::load(&dir, state.monitor.clone());
+    meter.configure(&state.profile);
     let mut last_tun_change: Option<Instant> = None;
     let mut pending_tun = None;
     let mut check = Instant::now();
@@ -470,6 +471,7 @@ pub fn run_with_status(
                                     "请先停止内核再删除最后一个订阅"
                                 );
                                 p.persist(&path)?;
+                                meter.configure(&p);
                                 state.profile = p;
                                 return Ok("订阅列表已保存");
                             }
@@ -483,6 +485,7 @@ pub fn run_with_status(
                     }
                     p.config(state.tun, 1, "", p.network.port)?;
                     if let Some(c) = core.as_mut() {
+                        meter.tick(&c.api, true);
                         let apply = (|| -> Result<Value> {
                             c.api.reload(&p)?;
                             let nodes = c.api.get("/proxies")?["proxies"].take();
@@ -522,6 +525,7 @@ pub fn run_with_status(
                         Core::launch(&dir, &exe, &p, false, true, p.network.port)?;
                         p.persist(&path)?;
                     }
+                    meter.configure(&p);
                     state.profile = p;
                     state.prediction = None;
                     state.connections = Value::Null;

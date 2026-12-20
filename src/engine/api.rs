@@ -64,6 +64,21 @@ impl Api {
         }
         let data = self.get("/connections")?;
         let count = data["connections"].as_array().map_or(0, Vec::len);
+        // Keep accounting independent of the connection page's 500-row limit.
+        let usage: Vec<_> = data["connections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                json!([
+                    c["id"],
+                    c["chains"][0],
+                    c["providerChains"][0],
+                    c["download"],
+                    c["upload"]
+                ])
+            })
+            .collect();
         let mut rows = vec![];
         for c in data["connections"]
             .as_array()
@@ -79,7 +94,9 @@ impl Api {
                 "rule":c["rule"],"payload":c["rulePayload"],"chains":c["chains"]}),
             );
         }
-        Ok(json!({"rows":rows,"count":count,"up":data["uploadTotal"],"down":data["downloadTotal"]}))
+        Ok(
+            json!({"usage":usage,"rows":rows,"count":count,"up":data["uploadTotal"],"down":data["downloadTotal"]}),
+        )
     }
     pub(super) fn batch(&self, names: &[String]) -> Result<Vec<u64>> {
         ensure!(names.len() <= 6, "每轮最多测试六个节点");

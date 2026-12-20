@@ -44,17 +44,29 @@ fn listener_scope_is_controlled_by_user() -> Result<()> {
 #[test]
 #[ignore = "requires mihomo.exe; loopback traffic only"]
 fn local_connection_and_traffic() -> Result<()> {
+    loopback_traffic(false)?;
+    loopback_traffic(true)
+}
+fn loopback_traffic(proxy: bool) -> Result<()> {
     use std::net::TcpStream;
     let dir = tempfile::tempdir()?;
-    let port = free_port()?;
-    let p = Profile {
-        network: crate::profile::Network { port, lan: false },
-        source: "proxies: [{name: local, type: direct}]\nrules: ['MATCH,DIRECT']".into(),
-        ..Default::default()
-    };
-    let core = Core::launch(dir.path(), &crate::test_core(), &p, false, false, port)?;
     let server = TcpListener::bind(("127.0.0.1", 0))?;
     let addr = server.local_addr()?;
+    let port = free_port()?;
+    let mut p = Profile {
+        network: crate::profile::Network { port, lan: false },
+        source: if proxy {
+            format!(
+                "proxies: [{{name: local, type: http, server: 127.0.0.1, port: {}}}]\nrules: ['MATCH,local']",
+                addr.port()
+            )
+        } else {
+            "proxies: [{name: local, type: direct}]\nrules: ['MATCH,DIRECT']".into()
+        },
+        ..Default::default()
+    };
+    p.restore_feeds()?;
+    let core = Core::launch(dir.path(), &crate::test_core(), &p, false, false, port)?;
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(Duration::from_secs(4)))?;
     write!(stream, "CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n")?;
@@ -68,7 +80,23 @@ fn local_connection_and_traffic() -> Result<()> {
     server.set_nonblocking(true)?;
     let start = Instant::now();
     let mut peer = loop {
-        if let Ok((peer, _)) = server.accept() {
+        if let Ok((mut peer, _)) = server.accept() {
+            peer.set_nonblocking(false)?;
+            peer.set_read_timeout(Some(Duration::from_secs(4)))?;
+            if proxy {
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    peer.read_exact(&mut byte)?;
+                    header.push(byte[0]);
+                    ensure!(header.len() < 4096, "invalid CONNECT request");
+                }
+                // Group health probes can arrive before the test tunnel.
+                if !header.starts_with(format!("CONNECT {addr} ").as_bytes()) {
+                    continue;
+                }
+                peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
+            }
             break peer;
         }
         ensure!(
@@ -77,12 +105,25 @@ fn local_connection_and_traffic() -> Result<()> {
         );
         thread::sleep(Duration::from_millis(10));
     };
-    peer.set_read_timeout(Some(Duration::from_secs(4)))?;
     peer.read_exact(&mut [0; 1024])?;
     peer.write_all(&[2; 2048])?;
     stream.read_exact(&mut [0; 2048])?;
     let data = core.api.snapshot(true)?;
     assert!(data["count"].as_u64().unwrap() > 0);
+    let view = monitor::Shared::default();
+    let mut meter = monitor::Meter::load(dir.path(), view.clone());
+    meter.configure(&p);
+    meter.tick(&core.api, false);
+    let v = view.lock().unwrap();
+    assert!(v.sample_error.is_empty());
+    if proxy {
+        assert_eq!(
+            v.feeds[&p.subscriptions[0].traffic_id()].session,
+            [2048, 1024]
+        );
+    } else {
+        assert!(v.feeds.is_empty());
+    }
     assert_eq!(data["rows"][0]["port"], addr.port().to_string());
     assert!(data["up"].as_u64().unwrap() >= 1024 && data["down"].as_u64().unwrap() >= 2048);
     assert!(!monitor::tail(dir.path())?.is_empty());
