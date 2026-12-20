@@ -35,7 +35,7 @@ use windows_sys::Win32::{
 };
 
 const NAME: &str = "RustProxyTunnel";
-const PIPE: &str = r"\\.\pipe\RustProxyTunnel-v2";
+const PIPE: &str = r"\\.\pipe\RustProxyTunnel-v3";
 const HOST: &str = "rust-proxy-service.exe";
 const HASH: &str = include_str!("../../assets/mihomo.sha256");
 const LIMIT: usize = 32 * 1024 * 1024;
@@ -55,7 +55,7 @@ pub fn validate(p: &Profile) -> Result<()> {
         "配置大小或模式无效"
     );
     p.strategy.validate()?;
-    let cfg = p.config(false, 1, "", engine::PORT)?;
+    let cfg = p.config(false, 1, "", p.network.port)?;
     fn check(v: &serde_yaml::Value, depth: usize) -> Result<()> {
         ensure!(depth < 48, "配置嵌套过深");
         match v {
@@ -255,8 +255,9 @@ pub fn status() -> Status {
         Ok(s) => match s.current_state {
             ServiceState::Running
                 if unsafe {
-                    WaitNamedPipeW(windows_sys::w!(r"\\.\pipe\RustProxyTunnel-v1"), 1)
-                } != 0 =>
+                    WaitNamedPipeW(windows_sys::w!(r"\\.\pipe\RustProxyTunnel-v1"), 1) != 0
+                        || WaitNamedPipeW(windows_sys::w!(r"\\.\pipe\RustProxyTunnel-v2"), 1) != 0
+                } =>
             {
                 Status::Legacy
             }
@@ -502,6 +503,8 @@ pub enum Request {
     Providers,
     UpdateProvider(String),
     Connections,
+    Monitor(bool),
+    Logs,
     Launch(Profile, bool),
     Alive,
     Stop,
@@ -641,7 +644,7 @@ fn service_main(_: Vec<OsString>) {
         })
     };
     let result = (|| -> Result<()> {
-        platform::contain_children()?;
+        platform::contain_children(false)?;
         let dir = install_dir()?;
         verify(&dir.join("mihomo.exe"))?;
         let file = listener(&fs::read_to_string(dir.join("owner.sid"))?, PIPE)?;
@@ -680,7 +683,7 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "uses a private test pipe and local port 7890; no SCM or TUN"]
+    #[ignore = "uses a private test pipe and temporary loopback port; no SCM or TUN"]
     fn pipe_session() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let work = dir.path().join("data");
@@ -701,7 +704,11 @@ mod tests {
         });
         let client = Client::open_pipe(&name, std::process::id())?;
         assert_eq!(client.call(Request::Alive)?, false);
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+            .local_addr()?
+            .port();
         let p = Profile {
+            network: crate::profile::Network { port, lan: false },
             source: "proxies: [{name: test, type: direct}]\nrules: ['MATCH,test']".into(),
             ..Default::default()
         };
@@ -711,6 +718,9 @@ mod tests {
         client.call(Request::Reload(changed))?;
         assert!(client.call(Request::Providers)?["providers"].is_object());
         assert!(client.call(Request::Connections)?.is_array());
+        assert!(client.call(Request::Monitor(false))?["up"].is_u64());
+        assert!(client.call(Request::Logs)?.is_string());
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
         assert_eq!(client.call(Request::Alive)?, true);
         assert_eq!(client.call(Request::Configs)?["tun"]["enable"], false);
         client.call(Request::Mode(1))?;
@@ -725,7 +735,7 @@ mod tests {
         client.call(Request::Launch(p, false))?;
         drop(client);
         worker.join().unwrap();
-        assert!(std::net::TcpListener::bind(("127.0.0.1", engine::PORT)).is_ok());
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
         Ok(())
     }
 }

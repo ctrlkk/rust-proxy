@@ -1,9 +1,11 @@
+use super::design::{badge, card, primary};
 use crate::subscriptions::{Change, Feed};
 use eframe::egui;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
 pub struct Editor {
+    adding: bool,
     editing: Option<usize>,
     deleting: Option<usize>,
     name: String,
@@ -13,59 +15,78 @@ impl Editor {
     pub fn show(&mut self, ui: &mut egui::Ui, feeds: &[Feed], running: bool) -> Option<Change> {
         let mut op = None;
         let editing = self.editing.is_some();
-        let form = ui.group(|ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(if editing {
-                    "编辑订阅"
-                } else {
-                    "添加订阅"
+        let top = ui.cursor().min;
+        let form = feeds.is_empty() || editing || self.adding;
+        if form {
+            card(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(if editing {
+                        "编辑订阅"
+                    } else {
+                        "添加订阅"
+                    });
+                    if feeds.is_empty() {
+                        badge(ui, "首份订阅自动设为主订阅", true);
+                    }
+                    if !feeds.is_empty() && ui.button("取消").clicked() {
+                        *self = Self::default();
+                    }
                 });
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.name).hint_text("名称（默认使用域名）"),
+                ui.add_space(2.);
+                ui.label("订阅地址");
+                let address = ui.add(
+                    super::design::input(&mut self.url)
+                        .password(true)
+                        .hint_text("Clash / Mihomo 订阅链接 https://…")
+                        .desired_width(f32::INFINITY),
                 );
-                if editing && ui.button("取消编辑").clicked() {
-                    *self = Self::default();
-                }
+                ui.label("订阅名称");
+                let name = ui.add(
+                    super::design::input(&mut self.name)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("可选，留空使用域名"),
+                );
+                let submit = (name.lost_focus() || address.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let valid = !self.url.trim().is_empty();
+                ui.add_space(3.);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            valid,
+                            primary(if editing {
+                                "保存修改"
+                            } else {
+                                "下载并添加"
+                            }),
+                        )
+                        .clicked()
+                        || (valid && submit)
+                    {
+                        op = Some(Change::Edit(
+                            self.editing,
+                            self.name.trim().into(),
+                            self.url.trim().into(),
+                        ));
+                    }
+                    ui.weak("仅导入可信来源。地址和节点凭据以明文保存在本机。");
+                });
             });
-            ui.add(
-                egui::TextEdit::singleline(&mut self.url)
-                    .password(true)
-                    .hint_text("Clash / Mihomo 订阅地址 https://…")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.url.trim().is_empty(),
-                        egui::Button::new(if editing {
-                            "保存修改"
-                        } else {
-                            "下载并添加"
-                        }),
-                    )
-                    .clicked()
-                {
-                    op = Some(Change::Edit(
-                        self.editing,
-                        self.name.trim().into(),
-                        self.url.trim().into(),
-                    ));
-                }
-                ui.weak("仅导入可信来源。地址和节点凭据以明文保存在本机。");
-            });
-        });
+        }
         if feeds.is_empty() {
-            ui.label("第一份订阅将自动设为主订阅。");
             return op;
         }
-        ui.add_space(10.);
         let count = feeds.iter().filter(|f| f.enabled).count();
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("已启用 {count} / {}", feeds.len()));
+            if !form && ui.add(primary("添加订阅")).clicked() {
+                self.adding = true;
+                self.deleting = None;
+            }
             if ui
                 .add_enabled(
-                    !editing && feeds.iter().any(|f| !f.url.is_empty()),
+                    !form && feeds.iter().any(|f| !f.url.is_empty()),
                     egui::Button::new("全部更新"),
                 )
                 .clicked()
@@ -73,22 +94,29 @@ impl Editor {
                 op = Some(Change::Refresh(None));
             }
         });
-        ui.label("主订阅提供规则和策略组。其他订阅只合并节点，使用 RP 策略组可选取合并后的节点。");
-        ui.weak("「设为主订阅」保留原有节点池；「仅用此订阅」关闭其他来源。运行中自动热重载。");
-        ui.add_enabled_ui(!editing, |ui| {
+        ui.collapsing("切换和合并有什么区别？", |ui| {
+            ui.label(
+                "主订阅提供规则和策略组。其他订阅只合并节点，使用 RP 策略组可选取合并后的节点。",
+            );
+            ui.weak("「设为主订阅」保留原有节点池；「仅用此订阅」关闭其他来源。运行中自动热重载。");
+        });
+        ui.add_enabled_ui(!form, |ui| {
             for (i, f) in feeds.iter().enumerate() {
-                ui.add_space(6.);
-                ui.group(|ui| {
+                card(ui).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&f.name);
-                        ui.label(if i == 0 {
-                            "主订阅"
-                        } else if f.enabled {
-                            "已合并"
-                        } else {
-                            "未启用"
-                        });
+                        badge(
+                            ui,
+                            if i == 0 {
+                                "主订阅"
+                            } else if f.enabled {
+                                "已合并"
+                            } else {
+                                "未启用"
+                            },
+                            f.enabled,
+                        );
                         ui.weak(format!("{} 个静态节点 · {} 个提供器", f.nodes, f.providers));
                         if f.updated > 0 {
                             let mins = SystemTime::now()
@@ -132,7 +160,10 @@ impl Editor {
                             self.deleting = None;
                             self.name = f.name.clone();
                             self.url = f.url.clone();
-                            form.response.scroll_to_me(Some(egui::Align::Min));
+                            ui.scroll_to_rect(
+                                egui::Rect::from_min_size(top, egui::Vec2::ZERO),
+                                Some(egui::Align::Min),
+                            );
                         }
                         if self.deleting == Some(i) {
                             if ui.button("确认删除").clicked() {

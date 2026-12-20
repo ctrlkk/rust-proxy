@@ -5,7 +5,10 @@
 /RustProxy/
 /profile.json
 /proxy.json
+/proxy-*.json
 /settings.json
+/window.json
+/traffic.json
 /switches.json
 /runtime-*.yaml
 /core.log

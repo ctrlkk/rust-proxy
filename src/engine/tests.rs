@@ -3,6 +3,92 @@ use crate::{profile::save, strategy};
 use serde_json::json;
 use std::io::{Read, Write};
 #[test]
+fn listener_scope_is_controlled_by_user() -> Result<()> {
+    let mut p = Profile {
+        source: "allow-lan: true\nbind-address: '*'\nproxies: [{name: local, type: direct}]".into(),
+        ..Default::default()
+    };
+    assert_eq!(p.network.port, 7890);
+    assert_eq!(p.config(false, 1234, "secret", 7890)?["allow-lan"], false);
+    p.network = crate::profile::Network {
+        port: 9123,
+        lan: true,
+    };
+    let cfg = p.for_service().config(false, 1234, "secret", 9123)?;
+    assert_eq!(cfg["allow-lan"], true);
+    assert_eq!(cfg["mixed-port"], 9123);
+    assert_eq!(cfg["external-controller"], "127.0.0.1:1234");
+    assert!(
+        cfg["lan-allowed-ips"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .all(|s| s != "0.0.0.0/0")
+    );
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("profile.json");
+    p.persist(&path)?;
+    assert_eq!(crate::profile::load(&path)?.network, p.network);
+    let socket = TcpListener::bind(("127.0.0.1", 0))?;
+    assert!(
+        crate::profile::Network {
+            port: socket.local_addr()?.port(),
+            lan: false
+        }
+        .check()
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires mihomo.exe; loopback traffic only"]
+fn local_connection_and_traffic() -> Result<()> {
+    use std::net::TcpStream;
+    let dir = tempfile::tempdir()?;
+    let port = free_port()?;
+    let p = Profile {
+        network: crate::profile::Network { port, lan: false },
+        source: "proxies: [{name: local, type: direct}]\nrules: ['MATCH,DIRECT']".into(),
+        ..Default::default()
+    };
+    let core = Core::launch(dir.path(), &crate::test_core(), &p, false, false, port)?;
+    let server = TcpListener::bind(("127.0.0.1", 0))?;
+    let addr = server.local_addr()?;
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(4)))?;
+    write!(stream, "CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n")?;
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf)?;
+    ensure!(
+        String::from_utf8_lossy(&buf[..n]).contains("200"),
+        "CONNECT failed"
+    );
+    stream.write_all(&[1; 1024])?;
+    server.set_nonblocking(true)?;
+    let start = Instant::now();
+    let mut peer = loop {
+        if let Ok((peer, _)) = server.accept() {
+            break peer;
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(4),
+            "local connection timeout"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    peer.set_read_timeout(Some(Duration::from_secs(4)))?;
+    peer.read_exact(&mut [0; 1024])?;
+    peer.write_all(&[2; 2048])?;
+    stream.read_exact(&mut [0; 2048])?;
+    let data = core.api.snapshot(true)?;
+    assert!(data["count"].as_u64().unwrap() > 0);
+    assert_eq!(data["rows"][0]["port"], addr.port().to_string());
+    assert!(data["up"].as_u64().unwrap() >= 1024 && data["down"].as_u64().unwrap() >= 2048);
+    assert!(!monitor::tail(dir.path())?.is_empty());
+    Ok(())
+}
+#[test]
 fn stopped_switches_persist_without_touching_network() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().to_owned();

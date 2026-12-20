@@ -1,4 +1,5 @@
 //! Windows integration: process lifetime, permissions and system proxy recovery.
+pub mod app_proxy;
 pub mod service;
 use crate::profile::save;
 use anyhow::{Result, ensure};
@@ -46,12 +47,17 @@ pub fn open_directory(path: &Path) -> Result<()> {
 }
 
 // Attach the whole app once, so child cores are reaped on abrupt GUI exit.
-pub fn contain_children() -> Result<()> {
+pub fn contain_children(allow_breakaway: bool) -> Result<()> {
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         ensure!(!job.is_null(), "无法创建 Windows 作业对象");
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // Only the GUI can launch an independent OpenCode background service.
+        // Mihomo never requests CREATE_BREAKAWAY_FROM_JOB.
+        if allow_breakaway {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        }
         if SetInformationJobObject(
             job,
             JobObjectExtendedLimitInformation,
@@ -186,4 +192,35 @@ fn isolated_registry_roundtrip() -> Result<()> {
     drop(k);
     root.delete_subkey(&name)?;
     Ok(())
+}
+/// Keep the native file picker on the UI thread. Never change the process CWD.
+pub fn choose_script() -> anyhow::Result<Option<std::path::PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::GetActiveWindow};
+    let mut path = vec![0u16; 32768];
+    let filter: Vec<u16> = "JavaScript (*.js)\0*.js\0\0".encode_utf16().collect();
+    // SAFETY: OPENFILENAMEW permits null optional pointers. Both UTF-16 buffers
+    // stay alive until the synchronous dialog returns.
+    unsafe {
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: GetActiveWindow(),
+            lpstrFilter: filter.as_ptr(),
+            lpstrFile: path.as_mut_ptr(),
+            nMaxFile: path.len() as u32,
+            Flags: OFN_FILEMUSTEXIST
+                | OFN_PATHMUSTEXIST
+                | OFN_NOCHANGEDIR
+                | OFN_EXPLORER
+                | OFN_HIDEREADONLY,
+            ..std::mem::zeroed()
+        };
+        if GetOpenFileNameW(&mut dialog) == 0 {
+            let err = CommDlgExtendedError();
+            anyhow::ensure!(err == 0, "打开文件对话框失败：{err}");
+            return Ok(None);
+        }
+    }
+    let len = path.iter().position(|&x| x == 0).unwrap_or(path.len());
+    Ok(Some(OsString::from_wide(&path[..len]).into()))
 }

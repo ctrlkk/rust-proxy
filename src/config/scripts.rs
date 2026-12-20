@@ -87,7 +87,19 @@ pub fn apply(list: &[Script], name: &str, source: &mut String) -> Result<String>
     Ok(logs)
 }
 
-pub fn report(cfg: &Y, logs: &str, hosts: &str) -> Result<String> {
+#[derive(Default, Clone)]
+pub struct Report {
+    pub elapsed: Duration,
+    pub log: String,
+    pub rules: String,
+}
+impl Report {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+pub fn report(cfg: &Y, logs: &str, hosts: &str) -> Result<Report> {
     let rules: Vec<String> = serde_yaml::from_value(cfg["rules"].clone())?;
     let mut text = format!(
         "{logs}生成配置：{} 条规则，{} 个静态节点，{} 个策略组\n",
@@ -114,12 +126,17 @@ pub fn report(cfg: &Y, logs: &str, hosts: &str) -> Result<String> {
             text.push_str(&format!("规则预测 {host} → 无法判断\n"));
         }
     }
+    let mut preview = String::new();
     for (i, line) in rules.iter().enumerate().take(30) {
-        text.push_str(&format!(
+        preview.push_str(&format!(
             "{}. {}\n",
             i + 1,
             line.chars().take(300).collect::<String>()
         ));
     }
-    Ok(text)
+    Ok(Report {
+        elapsed: Duration::ZERO,
+        log: text,
+        rules: preview,
+    })
 }

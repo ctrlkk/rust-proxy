@@ -46,7 +46,9 @@ fn chain_and_disable() -> Result<()> {
     let cfg = p.config(false, 1, "", 7890)?;
     assert_eq!(cfg["rules"][0], "DOMAIN,test.local,A");
     assert_eq!(cfg["rules"][4], "DOMAIN-SUFFIX,dola.com,DIRECT");
-    assert!(report(&cfg, "", "dola.com,bing.com")?.contains("dola.com → DIRECT"));
+    let output = report(&cfg, "", "dola.com,bing.com")?;
+    assert!(output.log.contains("dola.com → DIRECT"));
+    assert!(output.rules.starts_with("1. "));
     p.scripts.clear();
     p.compose()?;
     assert_eq!(p.source, original);

@@ -3,9 +3,62 @@ use crate::{
     platform, profile,
     service::{Maintenance, Status},
 };
-use eframe::egui::{self, Color32, ThemePreference};
+use eframe::egui::{self, ThemePreference};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
+
+/// Logical client size, independent of monitor DPI and the editor zoom.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
+pub(super) struct Window {
+    pub size: [f32; 2],
+    pub maximized: bool,
+}
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            size: [900., 560.],
+            maximized: false,
+        }
+    }
+}
+impl Window {
+    pub const MIN: [f32; 2] = [760., 520.];
+    fn valid(self) -> bool {
+        self.size
+            .into_iter()
+            .zip(Self::MIN)
+            .all(|(n, min)| (min..=32768.).contains(&n))
+    }
+    pub fn load(dir: &Path) -> Self {
+        fs::read(dir.join("window.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .filter(|w| w.valid())
+            .unwrap_or_default()
+    }
+    pub fn save(&self, dir: &Path) -> anyhow::Result<()> {
+        profile::save(&dir.join("window.json"), self)
+    }
+    pub fn observe(&mut self, view: &egui::ViewportInfo, zoom: f32) {
+        if view.minimized == Some(true) || view.fullscreen == Some(true) {
+            return;
+        }
+        if view.maximized == Some(true) {
+            self.maximized = true;
+            return;
+        }
+        if let Some(rect) = view.inner_rect {
+            let size = (rect.size() * zoom).round().into();
+            let normal = Self {
+                size,
+                maximized: false,
+            };
+            if normal.valid() {
+                *self = normal;
+            }
+        }
+    }
+}
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -19,41 +72,15 @@ enum Theme {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(skip)]
+    network: Option<profile::Network>,
     theme: Theme,
+    pub(super) exit_on_close: bool,
     #[serde(skip)]
     feedback: Option<Result<String, String>>,
 }
 
-pub fn accent(dark: bool) -> Color32 {
-    if dark {
-        Color32::from_rgb(106, 222, 198)
-    } else {
-        Color32::from_rgb(12, 104, 92)
-    }
-}
-
-pub fn style(s: &mut egui::Style) {
-    s.spacing.item_spacing = egui::vec2(10., 10.);
-    s.spacing.button_padding = egui::vec2(13., 7.);
-    let v = &mut s.visuals;
-    v.selection.bg_fill = if v.dark_mode {
-        Color32::from_rgb(24, 84, 78)
-    } else {
-        Color32::from_rgb(181, 229, 217)
-    };
-    v.selection.stroke.color = accent(v.dark_mode);
-    v.hyperlink_color = accent(v.dark_mode);
-    v.error_fg_color = if v.dark_mode {
-        Color32::from_rgb(255, 153, 153)
-    } else {
-        Color32::from_rgb(167, 37, 45)
-    };
-    s.text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(16.));
-    s.text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(16.));
-}
-
+use super::design::{accent, card};
 impl Settings {
     pub fn load(dir: &Path) -> Self {
         match fs::read(dir.join("settings.json")) {
@@ -78,18 +105,28 @@ impl Settings {
     fn save(&self, dir: &Path) -> anyhow::Result<()> {
         profile::save(&dir.join("settings.json"), self)
     }
+    fn persist(&mut self, ctx: &egui::Context, dir: &Path) {
+        self.apply(ctx);
+        self.feedback = Some(
+            self.save(dir)
+                .map(|_| "设置已保存".into())
+                .map_err(|e| format!("本次设置已生效，保存失败：{e}")),
+        );
+    }
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         dir: &Path,
         status: Status,
-        running: bool,
-        via_service: bool,
+        state: &crate::engine::State,
         busy: bool,
-    ) -> Option<Maintenance> {
+    ) -> Option<crate::engine::Action> {
+        let running = state.running;
+        let via_service = state.via_service;
+        let mut network_action = None;
         let mut action = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.strong("外观");
+            card(ui).show(ui,|ui|{ui.set_width(ui.available_width());ui.strong("外观");
             let old = self.theme;
             ui.horizontal_wrapped(|ui| {
                 ui.label("主题");
@@ -97,16 +134,43 @@ impl Settings {
                 ui.selectable_value(&mut self.theme, Theme::Light, "浅色");
                 ui.selectable_value(&mut self.theme, Theme::Dark, "暗色");
             });
-            if old != self.theme {
-                self.apply(ui.ctx());
-                self.feedback = Some(
-                    self.save(dir)
-                        .map(|_| "主题已保存".into())
-                        .map_err(|e| format!("本次已切换主题，保存失败：{e}")),
-                );
+            let mut hide = !self.exit_on_close;
+            if super::design::switch(ui,ui.id().with("tray"),"关闭到托盘",&mut hide).changed() {
+                self.exit_on_close = !hide;
+                super::tray::set_enabled(hide);
+                self.persist(ui.ctx(),dir);
             }
-            ui.add_space(8.);
-            ui.separator();
+            ui.weak("关闭窗口后保持内核运行，右键托盘图标可退出。");
+            if old != self.theme {
+                self.persist(ui.ctx(),dir);
+            }
+            });
+            card(ui).show(ui,|ui|{
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui|{
+                    ui.strong("代理监听");
+                    if running {ui.weak("停止内核后可修改");}
+                });
+                let saved=state.profile.network;
+                if running{self.network=None;}
+                let draft=self.network.get_or_insert(saved);
+                ui.add_enabled_ui(!busy&&!running,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label("HTTP / SOCKS5 端口");
+                        ui.add(egui::DragValue::new(&mut draft.port).range(1..=65535).speed(1.));
+                        ui.add_space(6.);
+                        super::design::switch(ui,ui.id().with("lan"),"允许局域网连接",&mut draft.lan);
+                        if ui.add_enabled(*draft!=saved,egui::Button::new("保存")).clicked(){
+                            network_action=Some(crate::engine::Action::Network(*draft));
+                        }
+                        if *draft!=saved&&ui.button("撤销").clicked(){*draft=saved;}
+                    });
+                });
+                if draft.lan{
+                    ui.colored_label(ui.visuals().warn_fg_color,"同一私有网络的设备可通过本机 IPv4 地址使用代理，无需密码。仅在可信网络开启。");
+                }else{ui.weak("仅本机可用。控制接口始终只允许本机访问。");}
+            });
+            card(ui).show(ui,|ui|{ui.set_width(ui.available_width());
             ui.strong("系统服务");
             let state=match status{
                 Status::Missing=>"未安装",Status::Stopped=>"已停止",Status::Running=>"运行中",
@@ -130,7 +194,7 @@ impl Settings {
                 });
             });
             ui.weak("维护前请先停止内核。安装、重启和卸载需要 Windows 管理员授权。");
-            ui.separator();
+            });card(ui).show(ui,|ui|{ui.set_width(ui.available_width());
             ui.strong("数据保存目录");
             let path = dir.display().to_string();
             egui::Frame::group(ui.style())
@@ -153,7 +217,7 @@ impl Settings {
             ui.weak(
                 "这里保存订阅、分流规则、界面设置和内核日志。订阅文件包含明文凭据，请勿直接分享。",
             );
-            match &self.feedback {
+            });match &self.feedback {
                 Some(Ok(msg)) => {
                     ui.colored_label(accent(ui.visuals().dark_mode), msg);
                 }
@@ -163,7 +227,7 @@ impl Settings {
                 None => (),
             }
         });
-        action
+        network_action.or_else(|| action.map(crate::engine::Action::Maintain))
     }
 }
 
@@ -171,18 +235,54 @@ impl Settings {
 mod tests {
     use super::*;
     #[test]
+    fn window_remembers_normal_size_across_maximize_and_minimize() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut window = Window::load(temp.path());
+        assert_eq!(window, Window::default());
+        let mut v = egui::ViewportInfo {
+            inner_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800., 520.),
+            )),
+            ..Default::default()
+        };
+        window.observe(&v, 1.25);
+        v.maximized = Some(true);
+        window.observe(&v, 1.);
+        v.maximized = Some(false);
+        v.minimized = Some(true);
+        window.observe(&v, 1.);
+        window.save(temp.path())?;
+        assert_eq!(
+            Window::load(temp.path()),
+            Window {
+                size: [1000., 650.],
+                maximized: true
+            }
+        );
+        fs::write(
+            temp.path().join("window.json"),
+            r#"{"size":[0,0],"maximized":true}"#,
+        )?;
+        assert_eq!(Window::load(temp.path()), Window::default());
+        Ok(())
+    }
+    #[test]
     fn theme_round_trip_and_fallback() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let ctx = egui::Context::default();
-        ctx.all_styles_mut(style);
+        ctx.all_styles_mut(crate::ui::design::style);
         let mut settings = Settings::load(dir);
         assert!(settings.theme == Theme::System);
+        assert!(!settings.exit_on_close);
+        settings.exit_on_close = true;
         for theme in [Theme::Dark, Theme::Light, Theme::System] {
             settings.theme = theme;
             settings.save(dir).unwrap();
             let loaded = Settings::load(dir);
             assert!(loaded.theme == theme);
+            assert!(loaded.exit_on_close);
             loaded.apply(&ctx);
             if theme != Theme::System {
                 assert_eq!(ctx.style().visuals.dark_mode, theme == Theme::Dark)

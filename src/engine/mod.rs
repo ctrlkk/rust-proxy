@@ -2,6 +2,7 @@
 mod api;
 mod http;
 mod messages;
+pub mod monitor;
 mod session;
 mod smart;
 
@@ -14,7 +15,9 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use api::Api;
 use http::{agent, download};
-pub use messages::{Action, Event, PORT, State, Switches};
+#[cfg(test)]
+pub use messages::PORT;
+pub use messages::{Action, Event, State, Switches};
 use serde_json::Value;
 pub use session::serve;
 use smart::Smart;
@@ -30,6 +33,7 @@ use std::{
 };
 
 struct Core {
+    logger: Option<thread::JoinHandle<()>>,
     regional: HashMap<String, Smart>,
     smart: Smart,
     child: Option<Child>,
@@ -41,6 +45,9 @@ impl Drop for Core {
         if let Some(child) = self.child.as_mut() {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(logger) = self.logger.take() {
+                let _ = logger.join();
+            }
         } else if let Some(s) = &self.api.service {
             let _ = s.call(Request::Stop);
         }
@@ -54,6 +61,7 @@ impl Core {
         let client = service::Client::connect()?;
         client.call(Request::Launch(p.for_service(), tun))?;
         Ok(Self {
+            logger: None,
             regional: HashMap::new(),
             smart: Smart::default(),
             child: None,
@@ -88,7 +96,10 @@ impl Core {
             !tun || platform::admin(),
             "请在设置中安装并启动系统服务，或以管理员身份运行"
         );
-        let ctl = free_port()?;
+        let mut ctl = free_port()?;
+        while ctl == port {
+            ctl = free_port()?;
+        }
         let secret = format!("{:032x}", rand::random::<u128>());
         let cfg = p.config(tun, ctl, &secret, port)?;
         let mut file = tempfile::Builder::new()
@@ -104,12 +115,17 @@ impl Core {
             .arg("-f")
             .arg(file.path())
             .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
+            .stdout(if check {
+                Stdio::from(log.try_clone()?)
+            } else {
+                Stdio::piped()
+            })
+            .stderr(log.try_clone()?);
         if check {
             cmd.arg("-t");
         }
         let mut core = Core {
+            logger: None,
             regional: HashMap::new(),
             smart: Smart::default(),
             child: Some(platform::spawn(&mut cmd).context("无法启动同目录的 mihomo.exe")?),
@@ -121,6 +137,9 @@ impl Core {
             },
             _file: Some(file),
         };
+        if let Some(stream) = core.child.as_mut().unwrap().stdout.take() {
+            core.logger = Some(monitor::capture(stream, log)?);
+        }
         let start = Instant::now();
         loop {
             if let Some(status) = core.child.as_mut().unwrap().try_wait()? {
@@ -163,8 +182,8 @@ fn set_kernel(
     if on {
         ensure!(core.is_none(), "内核已运行");
         ensure!(!state.profile.source.is_empty(), "请先添加订阅");
-        let guard = TcpListener::bind(("127.0.0.1", PORT)).context("端口 7890 已占用")?;
-        drop(guard);
+        state.profile.network.check()?;
+        let port = state.profile.network.port;
         let status = service::status();
         ensure!(
             status != service::Status::Legacy || !state.switches.tun,
@@ -177,11 +196,11 @@ fn set_kernel(
         let c = if status == service::Status::Running {
             Core::remote(&active, state.switches.tun).context("服务模式启动失败")?
         } else {
-            Core::launch(dir, exe, &active, state.switches.tun, false, PORT)?
+            Core::launch(dir, exe, &active, state.switches.tun, false, port)?
         };
         let nodes = c.api.get("/proxies")?["proxies"].take();
         if state.switches.system {
-            platform::enable(&backup, PORT).context("系统代理启用失败，已取消启动")?;
+            platform::enable(&backup, port).context("系统代理启用失败，已取消启动")?;
         }
         state.nodes = nodes;
         state.profile = active;
@@ -203,22 +222,39 @@ fn set_kernel(
     state.switches.save(dir)
 }
 
-pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, tx: Sender<Event>) {
+#[cfg(test)]
+fn run(dir: PathBuf, exe: PathBuf, state: State, rx: Receiver<Action>, tx: Sender<Event>) {
+    run_with_status(dir, exe, state, rx, tx, |_, _| {});
+}
+pub fn run_with_status(
+    dir: PathBuf,
+    exe: PathBuf,
+    mut state: State,
+    rx: Receiver<Action>,
+    tx: Sender<Event>,
+    mut status: impl FnMut(&State, bool),
+) {
     let backup = dir.join("proxy.json");
     let path = dir.join("profile.json");
     let mut core: Option<Core> = None;
+    let mut meter = monitor::Meter::load(&dir, state.monitor.clone());
+    let mut last_tun_change: Option<Instant> = None;
+    let mut pending_tun = None;
     let mut check = Instant::now();
     loop {
         if let Some(c) = core.as_mut()
             && !c.alive()
         {
             core = None;
+            pending_tun = None;
+            meter.stop();
             state.running = false;
             state.via_service = false;
             state.tun = false;
             state.unresponsive = false;
             let restored = platform::restore(&backup);
             state.system = restored.is_err();
+            status(&state, false);
             let _ = tx.send(Event::Failure(
                 state.clone(),
                 if restored.is_err() {
@@ -234,14 +270,24 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
         {
             check = Instant::now();
             let last = (state.unresponsive, state.tun, state.system);
+            let mut confirmed = None;
             match c.api.tun_enabled() {
                 Ok(tun) => {
                     state.unresponsive = false;
                     state.tun = tun;
+                    if pending_tun == Some(tun)
+                        && last_tun_change.is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+                    {
+                        state.switches.tun = tun;
+                        if state.switches.save(&dir).is_ok() {
+                            pending_tun = None;
+                            confirmed = Some(tun);
+                        }
+                    }
                 }
                 Err(_) => state.unresponsive = true,
             }
-            if let Ok(active) = platform::proxy_active(&backup, PORT) {
+            if let Ok(active) = platform::proxy_active(&backup, state.profile.network.port) {
                 state.system = active;
             }
             if !state.unresponsive
@@ -268,22 +314,45 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
                     }
                 }
             }
-            if last != (state.unresponsive, state.tun, state.system) {
+            if last != (state.unresponsive, state.tun, state.system) || confirmed.is_some() {
+                status(&state, false);
                 let _ = tx.send(Event::Health {
+                    confirmed,
                     unresponsive: state.unresponsive,
                     tun: state.tun,
                     system: state.system,
                 });
             }
         }
-        let action = match rx.recv_timeout(Duration::from_millis(400)) {
+        if let Some(c) = &core {
+            meter.tick(&c.api, false);
+        }
+        let action = match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Action::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => continue,
             Ok(a) => a,
         };
+        let local_log_changed = core.is_none()
+            && matches!(
+                &action,
+                Action::Kernel(true)
+                    | Action::Subscription(_)
+                    | Action::Scripts(..)
+                    | Action::Routing(_)
+                    | Action::Strategy(_)
+            );
         let mut quitting = false;
         let result = (|| -> Result<&str> {
             match action {
+                Action::Network(network) => {
+                    ensure!(core.is_none(), "请先停止内核");
+                    network.check()?;
+                    let mut p = state.profile.clone();
+                    p.network = network;
+                    p.persist(&path)?;
+                    state.profile = p;
+                    return Ok("代理端口与局域网设置已保存");
+                }
                 Action::Maintain(op) => {
                     ensure!(core.is_none(), "请先停止内核");
                     service::elevate(op)?;
@@ -299,7 +368,9 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
                 }
                 Action::Predict(host, process, port, network) => {
                     state.prediction = None;
-                    let cfg = state.profile.config(false, 1, "", PORT)?;
+                    let cfg = state
+                        .profile
+                        .config(false, 1, "", state.profile.network.port)?;
                     let rules: Vec<String> = serde_yaml::from_value(cfg["rules"].clone())?;
                     let remote = core.as_ref().and_then(|c| c.api.service.as_ref());
                     state.prediction = Some(crate::routing::predict(
@@ -362,9 +433,12 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
                         Action::Scripts(list, preview, hosts) => {
                             ensure!(!p.subscriptions.is_empty(), "请先添加订阅");
                             p.scripts = list;
+                            let started = Instant::now();
                             let logs = p.compose()?;
-                            let cfg = p.config(state.tun, 1, "", PORT)?;
-                            let report = crate::scripts::report(&cfg, &logs, &hosts)?;
+                            let cfg = p.config(state.tun, 1, "", p.network.port)?;
+                            let elapsed = started.elapsed();
+                            let mut report = crate::scripts::report(&cfg, &logs, &hosts)?;
+                            report.elapsed = elapsed;
                             if preview {
                                 state.script_report = report;
                                 return Ok("试运行完成，未保存或更改内核");
@@ -379,8 +453,15 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
                                 };
                                 let check_dir = dir.join("subscription-check");
                                 fs::create_dir_all(&check_dir)?;
-                                Core::launch(&check_dir, &exe, &single, false, true, PORT)
-                                    .context("订阅校验失败，请查看 subscription-check/core.log")?;
+                                Core::launch(
+                                    &check_dir,
+                                    &exe,
+                                    &single,
+                                    false,
+                                    true,
+                                    state.profile.network.port,
+                                )
+                                .context("订阅校验失败，请查看 subscription-check/core.log")?;
                                 Ok(())
                             })?;
                             if p.source.is_empty() || p.source == state.profile.source {
@@ -400,7 +481,7 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
                         }
                         _ => unreachable!(),
                     }
-                    p.config(state.tun, 1, "", PORT)?;
+                    p.config(state.tun, 1, "", p.network.port)?;
                     if let Some(c) = core.as_mut() {
                         let apply = (|| -> Result<Value> {
                             c.api.reload(&p)?;
@@ -438,7 +519,7 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
                         c.regional.clear();
                         c.smart = Smart::default();
                     } else {
-                        Core::launch(&dir, &exe, &p, false, true, PORT)?;
+                        Core::launch(&dir, &exe, &p, false, true, p.network.port)?;
                         p.persist(&path)?;
                     }
                     state.profile = p;
@@ -470,7 +551,7 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
                     options.validate()?;
                     p.strategy = options;
                     if !p.source.is_empty() {
-                        Core::launch(&dir, &exe, &p, false, true, PORT)?;
+                        Core::launch(&dir, &exe, &p, false, true, p.network.port)?;
                     }
                     p.persist(&path)?;
                     state.profile = p;
@@ -479,6 +560,9 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
                     return Ok("配置已保存");
                 }
                 Action::Kernel(on) => {
+                    if !on && let Some(c) = &core {
+                        meter.tick(&c.api, true);
+                    }
                     set_kernel(&dir, &exe, &mut state, &mut core, on)?;
                     return Ok(if on {
                         "内核已启动"
@@ -487,8 +571,21 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
                     });
                 }
                 Action::Tun(on) => {
+                    pending_tun = None;
                     if let Some(c) = &core {
-                        c.api.set_tun(on)?;
+                        // Both the tray and the overview go through this queue.
+                        // Let the previous Windows adapter teardown settle.
+                        if let Some(last) = last_tun_change {
+                            thread::sleep(Duration::from_secs(1).saturating_sub(last.elapsed()));
+                        }
+                        let result = c.api.set_tun(on);
+                        last_tun_change = Some(Instant::now());
+                        if let Err(e) = result {
+                            pending_tun = Some(on);
+                            check = Instant::now() - Duration::from_secs(2);
+                            return Err(e);
+                        }
+                        state.unresponsive = false;
                         state.tun = on;
                     }
                     state.switches.tun = on;
@@ -497,7 +594,7 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
                 }
                 Action::System(on) => {
                     if on && core.is_some() {
-                        platform::enable(&backup, PORT)?
+                        platform::enable(&backup, state.profile.network.port)?
                     } else if !on {
                         platform::restore(&backup)?
                     }
@@ -547,6 +644,14 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
         if quitting {
             break;
         }
+        if core.is_none() {
+            pending_tun = None;
+            last_tun_change = None;
+            meter.stop();
+            if local_log_changed && let Ok(log) = monitor::tail(&dir) {
+                state.monitor.lock().unwrap().logs = std::sync::Arc::new(log);
+            }
+        }
         let event = match result {
             Ok(msg) => Event::Done(state.clone(), msg.into()),
             Err(e) => Event::Failure(state.clone(), format!("{e:#}")),
@@ -554,7 +659,12 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
         if tx.send(event).is_err() {
             break;
         }
+        status(&state, true);
     }
+    if let Some(c) = &core {
+        meter.tick(&c.api, true);
+    }
+    meter.stop();
     let _ = platform::restore(&backup);
 }
 

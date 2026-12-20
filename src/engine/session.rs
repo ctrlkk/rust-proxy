@@ -1,23 +1,22 @@
 //! The privileged process builds its own configuration. Neither paths,
 //! controller credentials nor arbitrary HTTP commands cross the pipe.
-use super::{Core, PORT};
+use super::Core;
 use crate::{
     service::{self, Request},
     strategy::{SMART, TARGET},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{fs, net::TcpListener, path::Path};
+use std::{fs, path::Path};
 
 fn dispatch(req: Request, core: &mut Option<Core>, dir: &Path) -> Result<Value> {
     match req {
         Request::Launch(p, tun) => {
             ensure!(core.is_none(), "服务内核已在运行");
             service::validate(&p)?;
-            let guard = TcpListener::bind(("127.0.0.1", PORT)).context("端口 7890 已占用")?;
-            drop(guard);
+            p.network.check()?;
             let exe = dir.parent().context("无服务目录")?.join("mihomo.exe");
-            *core = Some(Core::launch(dir, &exe, &p, tun, false, PORT)?);
+            *core = Some(Core::launch(dir, &exe, &p, tun, false, p.network.port)?);
             Ok(Value::Null)
         }
         Request::Stop => {
@@ -39,6 +38,8 @@ fn dispatch(req: Request, core: &mut Option<Core>, dir: &Path) -> Result<Value> 
                     Ok(Value::Null)
                 }
                 Request::Connections => api.connections(),
+                Request::Monitor(rows) => api.snapshot(rows),
+                Request::Logs => Ok(Value::String(super::monitor::tail(dir)?)),
                 Request::Lookup(name, host) => {
                     ensure!(host.len() <= 512 && name.len() < 100, "查询长度超限");
                     let exe = dir.parent().context("服务目录无效")?.join("mihomo.exe");

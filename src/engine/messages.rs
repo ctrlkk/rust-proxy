@@ -7,8 +7,10 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::{fs, path::Path};
 
+#[cfg(test)]
 pub const PORT: u16 = 7890;
 pub enum Action {
+    Network(crate::profile::Network),
     Scripts(Vec<crate::scripts::Script>, bool, String),
     Predict(String, String, String, String),
     Maintain(service::Maintenance),
@@ -48,7 +50,8 @@ impl Switches {
 }
 #[derive(Default, Clone)]
 pub struct State {
-    pub script_report: String,
+    pub monitor: super::monitor::Shared,
+    pub script_report: crate::scripts::Report,
     pub via_service: bool,
     pub profile: Profile,
     pub switches: Switches,
@@ -68,6 +71,7 @@ pub enum Event {
     Delay(String, u64),
     Failure(State, String),
     Health {
+        confirmed: Option<bool>,
         unresponsive: bool,
         tun: bool,
         system: bool,

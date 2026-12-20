@@ -13,7 +13,7 @@ mod tests {
         let mut p=crate::profile::Profile{source:"proxies: [{name: JP, type: socks5, server: 127.0.0.1, port: 1}]\nrules: ['MATCH,JP']".into(),url:"secret".into(),..Default::default()};
         p.routes.active = Plan::preset(3);
         p.routes.active.text = "# OFF DOMAIN,demo,REJECT\nDOMAIN-SUFFIX,example.org,DIRECT".into();
-        let cfg = p.config(false, 1, "", 7890)?;
+        let cfg = p.config(false, 1, "", p.network.port)?;
         let rows = cfg["rules"].as_sequence().unwrap();
         assert_eq!(rows[0], "DOMAIN-SUFFIX,example.org,DIRECT");
         assert_eq!(rows.last().unwrap().as_str(), Some("MATCH,RP · 智能优选"));

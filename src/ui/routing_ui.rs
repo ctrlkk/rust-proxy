@@ -102,7 +102,7 @@ impl Editor {
     pub fn refresh(&mut self, p: &Profile) {
         self.exits = ["DIRECT", "REJECT", "GLOBAL"].map(String::from).to_vec();
         self.nodes.clear();
-        if let Ok(cfg) = p.config(false, 1, "", 7890) {
+        if let Ok(cfg) = p.config(false, 1, "", p.network.port) {
             for g in cfg["proxy-groups"].as_sequence().into_iter().flatten() {
                 if let Some(n) = g["name"].as_str()
                     && !REGIONS.iter().any(|(label, _)| region_name(label) == n)
@@ -128,7 +128,7 @@ impl Editor {
             if ui
                 .add_enabled(
                     !state.profile.source.is_empty(),
-                    egui::Button::new(if state.running {
+                    super::design::primary(if state.running {
                         "应用并热重载"
                     } else {
                         "校验并保存"
@@ -176,7 +176,7 @@ impl Editor {
         }
         let targets = auto_targets(&self.draft.active, &self.exits);
         if self.tab == 6 {
-            ui.add(TextEdit::singleline(&mut self.rule_query).hint_text("搜索已应用的规则"));
+            ui.add(super::design::input(&mut self.rule_query).hint_text("搜索已应用的规则"));
             let matches: Vec<_> = rules
                 .iter()
                 .enumerate()
@@ -229,7 +229,11 @@ impl Editor {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label("编辑方案");
-            ui.add(TextEdit::singleline(&mut self.draft.active.name).desired_width(170.));
+            ui.add(
+                super::design::input(&mut self.draft.active.name)
+                    .desired_width(162.)
+                    .hint_text("方案名称"),
+            );
             if ui.button("复制方案").clicked() {
                 self.replace(self.draft.active.clone());
             }
@@ -370,7 +374,7 @@ impl Editor {
                 );
                 if self.kind != "MATCH" {
                     ui.add(
-                        TextEdit::singleline(&mut self.value)
+                        super::design::input(&mut self.value)
                             .desired_width(146.)
                             .hint_text("匹配内容"),
                     );
@@ -413,7 +417,7 @@ impl Editor {
             });
             ui.horizontal_wrapped(|ui| {
                 ui.add(
-                    TextEdit::singleline(&mut self.query)
+                    super::design::input(&mut self.query)
                         .hint_text("搜索规则")
                         .desired_width(180.),
                 );
@@ -530,7 +534,7 @@ impl Editor {
             ui.push_id(i, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
-                        TextEdit::singleline(&mut p.name)
+                        super::design::input(&mut p.name)
                             .hint_text("规则集名称")
                             .desired_width(135.),
                     );
@@ -552,7 +556,7 @@ impl Editor {
                     }
                 });
                 ui.add(
-                    TextEdit::singleline(&mut p.url)
+                    super::design::input(&mut p.url)
                         .desired_width(f32::INFINITY)
                         .hint_text("https://…"),
                 );
@@ -642,7 +646,7 @@ impl Editor {
             });
         }
         ui.separator();
-        ui.add(TextEdit::singleline(&mut self.region_query).hint_text("搜索节点并修正地区"));
+        ui.add(super::design::input(&mut self.region_query).hint_text("搜索节点并修正地区"));
         for name in names.iter().filter(|n| n.contains(&self.region_query)) {
             ui.push_id(name, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -666,17 +670,17 @@ impl Editor {
         ui.weak("使用已保存规则和本地缓存的内置 MRS 做预测，不发起网络请求。其他规则集、地理库及需要 DNS 的规则可能无法判断。");
         ui.horizontal_wrapped(|ui| {
             ui.add(
-                TextEdit::singleline(&mut self.host)
+                super::design::input(&mut self.host)
                     .hint_text("域名或 IP")
                     .desired_width(190.),
             );
             ui.add(
-                TextEdit::singleline(&mut self.process)
+                super::design::input(&mut self.process)
                     .hint_text("进程名称或路径")
                     .desired_width(160.),
             );
             ui.add(
-                TextEdit::singleline(&mut self.port)
+                super::design::input(&mut self.port)
                     .hint_text("端口")
                     .desired_width(64.),
             );

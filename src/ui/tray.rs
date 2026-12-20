@@ -1,0 +1,319 @@
+//! The native window owns the tray icon. Keep processing shell callbacks even
+//! while the renderer is suspended, without retaining a pointer to App.
+mod popup;
+use crate::engine::{Action, State};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{
+    cell::Cell,
+    hash::{DefaultHasher, Hash, Hasher},
+    ptr::null_mut,
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        UI::{Shell::*, WindowsAndMessaging::*},
+    },
+    w,
+};
+
+const CALLBACK: u32 = WM_APP + 471;
+const OPEN: u32 = WM_APP + 472;
+const EXIT: u32 = WM_APP + 473;
+const UPDATE: u32 = WM_APP + 474;
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+#[derive(Default, Clone, Copy, PartialEq)]
+struct View {
+    dark: bool,
+    busy: bool,
+    running: bool,
+    system: bool,
+    tun: bool,
+    active_system: bool,
+    active_tun: bool,
+}
+impl View {
+    fn appearance(self) -> ([u8; 3], &'static str) {
+        match (self.active_system, self.active_tun) {
+            (false, false) => ([116, 130, 146], "代理与 TUN 未启用"),
+            (true, false) => ([0, 155, 119], "系统代理"),
+            (false, true) => ([44, 124, 237], "TUN"),
+            (true, true) => ([146, 88, 227], "系统代理 + TUN"),
+        }
+    }
+}
+thread_local! {
+    static ENABLED: Cell<bool> = const { Cell::new(true) };
+    static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
+    static VIEW: Cell<View> = Cell::default();
+    static COMMANDS: std::cell::OnceCell<std::sync::mpsc::Sender<Action>> = const { std::cell::OnceCell::new() };
+    static UPDATES: std::cell::OnceCell<std::sync::mpsc::Receiver<(View,bool)>> = const { std::cell::OnceCell::new() };
+}
+fn snapshot(s: &State) -> View {
+    View {
+        running: s.running,
+        system: s.switches.system,
+        tun: if s.running { s.tun } else { s.switches.tun },
+        active_system: s.running && s.system,
+        active_tun: s.running && s.tun,
+        ..View::default()
+    }
+}
+pub fn pending() -> bool {
+    VIEW.get().busy
+}
+pub fn set_busy(busy: bool) {
+    VIEW.set(View { busy, ..VIEW.get() });
+}
+pub fn sync(ctx: &eframe::egui::Context, s: &State, busy: bool) {
+    update(View {
+        dark: ctx.style().visuals.dark_mode,
+        busy,
+        ..snapshot(s)
+    });
+}
+fn update(v: View) {
+    let old = VIEW.replace(v);
+    let h = WINDOW.get();
+    if !h.is_null()
+        && (old.appearance() != v.appearance() || old.running != v.running)
+        && !icon(h, NIM_MODIFY)
+    {
+        icon(h, NIM_ADD);
+    }
+}
+pub fn set_enabled(value: bool) {
+    ENABLED.set(value);
+}
+
+#[test]
+fn tray_uses_effective_status_for_four_distinct_colors() {
+    let ctx = eframe::egui::Context::default();
+    let mut state = State::default();
+    state.switches.system = true;
+    state.switches.tun = true;
+    sync(&ctx, &state, false);
+    assert_eq!(VIEW.get().appearance(), View::default().appearance());
+    let mut colors = std::collections::HashSet::new();
+    state.running = true;
+    for (system, tun) in [(false, false), (true, false), (false, true), (true, true)] {
+        state.system = system;
+        state.tun = tun;
+        sync(&ctx, &state, false);
+        assert!(colors.insert(VIEW.get().appearance().0));
+    }
+    VIEW.set(View::default());
+}
+
+fn marker() -> Vec<u16> {
+    let mut hash = DefaultHasher::new();
+    std::env::var_os("LOCALAPPDATA").hash(&mut hash);
+    format!("RustProxy.Main.{:x}\0", hash.finish())
+        .encode_utf16()
+        .collect()
+}
+pub fn reopen() -> bool {
+    let key = marker();
+    unsafe {
+        let mut h = null_mut();
+        loop {
+            h = FindWindowExW(null_mut(), h, std::ptr::null(), w!("Rust Proxy"));
+            if h.is_null() {
+                return false;
+            }
+            if !GetPropW(h, key.as_ptr()).is_null() {
+                return PostMessageW(h, OPEN, 0, 0) != 0;
+            }
+        }
+    }
+}
+pub fn install(
+    cc: &eframe::CreationContext<'_>,
+    enabled: bool,
+    commands: std::sync::mpsc::Sender<Action>,
+) -> impl FnMut(&State, bool) + Send + use<> {
+    set_enabled(enabled);
+    let h = attach(cc) as usize;
+    let (tx, rx) = std::sync::mpsc::channel();
+    COMMANDS.with(|c| {
+        let _ = c.set(commands);
+    });
+    UPDATES.with(|c| {
+        let _ = c.set(rx);
+    });
+    move |s, done| {
+        if h != 0 && tx.send((snapshot(s), done)).is_ok() {
+            unsafe {
+                PostMessageW(h as HWND, UPDATE, 0, 0);
+            }
+        }
+    }
+}
+fn attach(cc: &eframe::CreationContext<'_>) -> HWND {
+    let Ok(handle) = cc.window_handle() else {
+        return null_mut();
+    };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else {
+        return null_mut();
+    };
+    let h = win.hwnd.get() as HWND;
+    unsafe {
+        let restart = RegisterWindowMessageW(w!("TaskbarCreated"));
+        if restart != 0 && SetWindowSubclass(h, Some(proc), 1, restart as usize) != 0 {
+            WINDOW.set(h);
+            SetPropW(h, marker().as_ptr(), h);
+            icon(h, NIM_ADD);
+            return h;
+        }
+    }
+    null_mut()
+}
+fn icon(h: HWND, op: u32) -> bool {
+    unsafe {
+        let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+        data.cbSize = std::mem::size_of_val(&data) as u32;
+        data.hWnd = h;
+        data.uID = 1;
+        data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        data.uCallbackMessage = CALLBACK;
+        if op == NIM_DELETE {
+            return Shell_NotifyIconW(op, &data) != 0;
+        }
+        let v = VIEW.get();
+        let (color, status) = v.appearance();
+        let mut pixels = super::design::app_icon().rgba;
+        for px in pixels.chunks_exact_mut(4) {
+            if px[3] != 0 && px[0] != 255 {
+                px[..3].copy_from_slice(&[color[2], color[1], color[0]]);
+            }
+        }
+        let owned = CreateIcon(
+            null_mut(),
+            64,
+            64,
+            1,
+            32,
+            [0u8; 512].as_ptr(),
+            pixels.as_ptr(),
+        );
+        data.hIcon = owned;
+        if data.hIcon.is_null() {
+            data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+        }
+        let tip = format!(
+            "Rust Proxy · {}",
+            if v.running { status } else { "内核已停止" }
+        );
+        for (dst, c) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
+            *dst = c;
+        }
+        let ok = Shell_NotifyIconW(op, &data) != 0;
+        if !owned.is_null() {
+            DestroyIcon(owned);
+        }
+        ok
+    }
+}
+fn show(h: HWND) {
+    unsafe {
+        ShowWindow(
+            h,
+            if IsIconic(h) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        SetForegroundWindow(h);
+    }
+}
+fn menu(h: HWND) {
+    let v = VIEW.get();
+    match popup::track(v) {
+        1 => unsafe {
+            PostMessageW(h, OPEN, 0, 0);
+        },
+        2 => unsafe {
+            PostMessageW(h, EXIT, 0, 0);
+        },
+        id @ (3 | 4) if !v.busy && !pending() => {
+            let action = if id == 3 {
+                Action::System(!v.system)
+            } else {
+                Action::Tun(!v.tun)
+            };
+            set_busy(COMMANDS.with(|c| c.get().is_some_and(|tx| tx.send(action).is_ok())));
+        }
+        _ => {}
+    }
+}
+// SAFETY: installed and removed on the window's UI thread. No borrowed state
+// crosses the callback boundary; restart is a registered Windows message id.
+unsafe extern "system" fn proc(
+    h: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    restart: usize,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            UPDATE => {
+                UPDATES.with(|c| {
+                    if let Some(rx) = c.get() {
+                        while let Ok((v, done)) = rx.try_recv() {
+                            let old = VIEW.get();
+                            update(View {
+                                dark: old.dark,
+                                busy: !done && old.busy,
+                                ..v
+                            });
+                        }
+                    }
+                });
+                return 0;
+            }
+            WM_CLOSE if ENABLED.get() => {
+                if icon(h, NIM_MODIFY) || icon(h, NIM_ADD) {
+                    ShowWindow(h, SW_HIDE);
+                } else {
+                    show(h);
+                    MessageBoxW(
+                        h,
+                        w!("无法创建托盘图标，请在设置中关闭「关闭到托盘」后退出。"),
+                        w!("Rust Proxy"),
+                        MB_OK,
+                    );
+                }
+                return 0;
+            }
+            OPEN => {
+                show(h);
+                return 0;
+            }
+            EXIT => {
+                ShowWindow(h, SW_SHOWNA);
+                return DefSubclassProc(h, WM_CLOSE, 0, 0);
+            }
+            CALLBACK => {
+                match lp as u32 {
+                    WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => show(h),
+                    WM_RBUTTONUP | WM_CONTEXTMENU => menu(h),
+                    _ => {}
+                }
+                return 0;
+            }
+            WM_NCDESTROY => {
+                WINDOW.set(null_mut());
+                RemovePropW(h, marker().as_ptr());
+                RemoveWindowSubclass(h, Some(proc), id);
+                icon(h, NIM_DELETE);
+            }
+            _ if msg as usize == restart && !icon(h, NIM_ADD) && IsWindowVisible(h) == 0 => {
+                show(h);
+            }
+            _ => {}
+        }
+        DefSubclassProc(h, msg, wp, lp)
+    }
+}

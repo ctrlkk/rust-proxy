@@ -7,6 +7,7 @@ use std::{fs, io::Write, path::Path};
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
+    pub network: Network,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<crate::scripts::Script>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -17,6 +18,31 @@ pub struct Profile {
     pub source: String,
     pub extra: String,
     pub mode: usize,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Network {
+    pub port: u16,
+    pub lan: bool,
+}
+impl Default for Network {
+    fn default() -> Self {
+        Self {
+            port: 7890,
+            lan: false,
+        }
+    }
+}
+impl Network {
+    pub fn check(self) -> Result<()> {
+        ensure!(self.port != 0, "代理端口范围为 1–65535");
+        let address = if self.lan { "0.0.0.0" } else { "127.0.0.1" };
+        let _tcp = std::net::TcpListener::bind((address, self.port))
+            .with_context(|| format!("TCP 端口 {} 已占用或不可用", self.port))?;
+        let _udp = std::net::UdpSocket::bind((address, self.port))
+            .with_context(|| format!("UDP 端口 {} 已占用或不可用", self.port))?;
+        Ok(())
+    }
 }
 
 pub const MODES: [&str; 3] = ["rule", "global", "direct"];
@@ -46,6 +72,7 @@ impl Profile {
     /// Launch and reload transfer only the data needed to rebuild the active configuration.
     pub fn for_service(&self) -> Self {
         Self {
+            network: self.network,
             source: self.source.clone(),
             mode: self.mode,
             extra: self.extra.clone(),
@@ -66,7 +93,7 @@ impl Profile {
 allow-lan: false
 bind-address: '127.0.0.1'
 profile: {store-selected: true}
-log-level: warning
+log-level: info
 dns:
   enable: true
   enhanced-mode: fake-ip
@@ -78,7 +105,19 @@ tun:
   dns-hijack: ['any:53']
 ",
         )?;
+        ensure!(port != 0, "无效的混合端口");
         cfg["mixed-port"] = port.into();
+        if self.network.lan {
+            cfg["allow-lan"] = true.into();
+            cfg["bind-address"] = "0.0.0.0".into();
+            cfg["lan-allowed-ips"] = serde_yaml::to_value([
+                "127.0.0.0/8",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "::1/128",
+            ])?;
+        }
         cfg["external-controller"] = format!("127.0.0.1:{controller}").into();
         cfg["secret"] = secret.into();
         cfg["tun"]["enable"] = tun.into();

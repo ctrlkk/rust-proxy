@@ -56,21 +56,30 @@ impl Api {
         if let Some(s) = &self.service {
             return s.call(Request::Connections);
         }
+        Ok(self.snapshot(true)?["rows"].take())
+    }
+    pub(super) fn snapshot(&self, details: bool) -> Result<Value> {
+        if let Some(s) = &self.service {
+            return s.call(Request::Monitor(details));
+        }
         let data = self.get("/connections")?;
+        let count = data["connections"].as_array().map_or(0, Vec::len);
         let mut rows = vec![];
         for c in data["connections"]
             .as_array()
             .into_iter()
             .flatten()
-            .take(500)
+            .take(if details { 500 } else { 0 })
         {
             let m = &c["metadata"];
             rows.push(
                 json!({"host":m["host"],"ip":m["destinationIP"],"process":m["process"],
+                "port":m["destinationPort"],"source":m["sourceIP"],"network":m["network"],"type":m["type"],
+                "upload":c["upload"],"download":c["download"],"start":c["start"],
                 "rule":c["rule"],"payload":c["rulePayload"],"chains":c["chains"]}),
             );
         }
-        Ok(rows.into())
+        Ok(json!({"rows":rows,"count":count,"up":data["uploadTotal"],"down":data["downloadTotal"]}))
     }
     pub(super) fn batch(&self, names: &[String]) -> Result<Vec<u64>> {
         ensure!(names.len() <= 6, "每轮最多测试六个节点");
@@ -141,17 +150,59 @@ impl Api {
     }
     pub(super) fn set_tun(&self, on: bool) -> Result<()> {
         if let Some(s) = &self.service {
-            s.call(Request::Tun(on))?;
-            return Ok(());
+            return match s.call(Request::Tun(on)) {
+                Ok(_) => Ok(()),
+                // An older v3 service may give up after 3 seconds even though
+                // the adapter is still being created. Never replay its PATCH.
+                Err(e) if e.to_string().contains("/configs") => self.confirm_tun(on, true),
+                Err(e) => Err(e),
+            };
         }
         ensure!(
             !on || platform::admin(),
             "请停止内核并在设置中安装服务，或以管理员身份运行"
         );
-        self.request("PATCH", "/configs")
-            .send_json(json!({"tun":{"enable":on}}))?;
-        ensure!(self.tun_enabled()? == on, "TUN 切换未生效，请检查 core.log");
-        Ok(())
+        self.patch_tun(on, Duration::from_secs(15))
+    }
+    fn patch_tun(&self, on: bool, timeout: Duration) -> Result<()> {
+        // Creating/destroying a Wintun adapter can outlive an ordinary API
+        // request. Do not reuse a pooled socket across the routing change.
+        let result = super::http::agent(15)
+            .request("PATCH", &format!("{}/configs", self.base))
+            .set("Authorization", &self.auth)
+            .set("Connection", "close")
+            .timeout(timeout)
+            .send_json(json!({"tun":{"enable":on}}));
+        let uncertain = match result {
+            Ok(_) => false,
+            Err(ureq::Error::Status(code, _)) => {
+                bail!("内核拒绝切换 TUN（HTTP {code}），请检查日志")
+            }
+            Err(ureq::Error::Transport(_)) => true,
+        };
+        self.confirm_tun(on, uncertain)
+    }
+    fn confirm_tun(&self, on: bool, uncertain: bool) -> Result<()> {
+        let mut observed = None;
+        for wait in [0, 250, 750, 1500] {
+            if wait > 0 {
+                thread::sleep(Duration::from_millis(wait));
+            }
+            if let Ok(active) = self.tun_enabled() {
+                if active == on {
+                    return Ok(());
+                }
+                observed = Some(active);
+                if !uncertain && wait >= 250 {
+                    break;
+                }
+            }
+        }
+        let action = if on { "开启" } else { "关闭" };
+        if observed.is_some() {
+            bail!("TUN 未能{action}，请查看「日志」中的虚拟网卡错误");
+        }
+        bail!("无法确认 TUN 是否已{action}，将自动核对状态；持续无响应时请重启内核")
     }
     pub(super) fn request(&self, method: &str, path: &str) -> ureq::Request {
         self.http
@@ -190,4 +241,107 @@ pub(super) fn segment(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes())
         .collect::<String>()
         .replace('+', "%20")
+}
+
+#[cfg(test)]
+mod tun_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    // Real loopback HTTP, without touching a virtual adapter. A second PATCH
+    // would hit the GET assertion and fail the test.
+    fn exercise(
+        delay: Duration,
+        deadline: Duration,
+        observations: &'static [bool],
+        target: bool,
+    ) -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let api = Api {
+            base: format!("http://{}", listener.local_addr()?),
+            auth: "Bearer local".into(),
+            http: super::super::http::agent(3),
+            service: None,
+        };
+        listener.set_nonblocking(true)?;
+        let worker = thread::spawn(move || {
+            for i in 0..=observations.len() {
+                let start = std::time::Instant::now();
+                let mut socket = loop {
+                    if let Ok((s, _)) = listener.accept() {
+                        break s;
+                    }
+                    assert!(
+                        start.elapsed() < Duration::from_secs(6),
+                        "missing controller request"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    let mut b = [0];
+                    socket.read_exact(&mut b).unwrap();
+                    headers.push(b[0]);
+                }
+                let headers = String::from_utf8(headers).unwrap();
+                if i == 0 {
+                    assert!(headers.starts_with("PATCH /configs "));
+                    let expected = json!({"tun":{"enable":target}}).to_string();
+                    let mut body = vec![0; expected.len()];
+                    socket.read_exact(&mut body).unwrap();
+                    assert_eq!(body, expected.as_bytes());
+                    thread::sleep(delay);
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                    );
+                } else {
+                    assert!(headers.starts_with("GET /configs "));
+                    let body = json!({"tun":{"enable":observations[i-1]}}).to_string();
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let result = api.patch_tun(target, deadline);
+        worker.join().unwrap();
+        result
+    }
+    #[test]
+    fn slow_adapter_and_timed_out_patch() -> Result<()> {
+        exercise(
+            Duration::from_millis(3200),
+            Duration::from_secs(15),
+            &[true],
+            true,
+        )?;
+        exercise(
+            Duration::from_millis(350),
+            Duration::from_millis(150),
+            &[true, false],
+            false,
+        )
+    }
+    #[test]
+    fn accepted_patch_must_be_verified() {
+        let e = exercise(
+            Duration::ZERO,
+            Duration::from_secs(15),
+            &[false, false],
+            true,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("未能开启"));
+    }
 }
