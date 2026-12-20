@@ -1,0 +1,24 @@
+[package]
+name = "rust-proxy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts","glow","x11"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+ureq = { version = "2.12", features = ["json"] }
+url = "2"
+rand = "0.9"
+tempfile = "3"
+ipnet = "2"
+regex = "1"
+rquickjs = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-service = "0.8"
+sha2 = "0.10"
+windows-sys = {version="0.59",features=["Win32_Networking_WinInet","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_System_JobObjects","Win32_Security","Win32_System_Threading","Win32_Foundation","Win32_Security_Authorization","Win32_System_Pipes","Win32_Storage_FileSystem","Win32_System_IO","Win32_System_Com","Win32_System_Registry"]}

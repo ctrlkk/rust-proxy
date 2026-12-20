@@ -1,0 +1,12 @@
+/target
+/binaries/
+/dist/
+# Local runtime data must never be committed.
+/RustProxy/
+/profile.json
+/proxy.json
+/settings.json
+/switches.json
+/runtime-*.yaml
+/core.log
+/cache.db
