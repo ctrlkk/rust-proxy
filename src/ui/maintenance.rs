@@ -21,6 +21,10 @@ fn clear_preferences(dir: &Path) -> Result<()> {
         "window.json",
         "switches.json",
         "traffic.json",
+        "traffic.db",
+        "traffic.db-wal",
+        "traffic.db-shm",
+        "traffic.db-journal",
     ] {
         match fs::remove_file(dir.join(name)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),

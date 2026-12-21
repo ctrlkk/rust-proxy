@@ -122,6 +122,7 @@ tun:
         cfg["secret"] = secret.into();
         cfg["tun"]["enable"] = tun.into();
         cfg["mode"] = MODES[self.mode].into();
+        cfg["find-process-mode"] = "always".into();
         // Subscription data cannot set the controller, listeners, UI or TUN.
         for key in [
             "proxies",

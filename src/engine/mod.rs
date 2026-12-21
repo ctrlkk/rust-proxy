@@ -397,6 +397,22 @@ pub fn run_with_status(
                     )?);
                     return Ok("本地匹配预测完成");
                 }
+                Action::RecordDomains(enabled) => {
+                    meter.set_domains(Some(enabled))?;
+                    return Ok(if enabled {
+                        "已开启域名记录"
+                    } else {
+                        "已暂停域名记录，历史保留"
+                    });
+                }
+                Action::DomainRetention(days) => {
+                    meter.set_retention(days)?;
+                    return Ok("域名保留期限已更新");
+                }
+                Action::ClearDomains => {
+                    meter.set_domains(None)?;
+                    return Ok("已清除所有软件的域名历史");
+                }
                 Action::Connections => {
                     state.connections = core.as_ref().context("请先启动内核")?.api.connections()?;
                     return Ok("已读取当前连接");

@@ -459,7 +459,9 @@ impl eframe::App for App {
                                 self.s.running,
                             ),
                             Page::Logs | Page::Connections | Page::Traffic => {
-                                self.activity.show(ui, self.page, &self.s)
+                                if let Some(action) = self.activity.show(ui, self.page, &self.s) {
+                                    self.send(action);
+                                }
                             }
                             Page::Home => {
                                 egui::ScrollArea::vertical().show(ui, |ui| self.home(ui));

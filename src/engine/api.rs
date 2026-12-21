@@ -75,7 +75,9 @@ impl Api {
                     c["chains"][0],
                     c["providerChains"][0],
                     c["download"],
-                    c["upload"]
+                    c["upload"],
+                    c["metadata"]["process"],
+                    c["metadata"]["host"]
                 ])
             })
             .collect();

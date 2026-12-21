@@ -3,6 +3,61 @@ use crate::{profile::save, strategy};
 use serde_json::json;
 use std::io::{Read, Write};
 #[test]
+fn legacy_rankings_stay_unfiltered_after_migration() -> Result<()> {
+    use monitor::{Meter, Outbound, Ranking, Scope, Shared};
+    let dir = tempfile::tempdir()?;
+    let day = "2026-12-20";
+    let path = dir.path().join("traffic.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "global": { (day): [100,20] },
+            "feeds": { "feed-a": { (day): [50,15] } },
+            "apps": { "chrome.exe": { (day): [90,18] } },
+            "domains": { "chrome.exe": { "example.com": { (day): [60,12] } } },
+            "record_domains": true
+        }))?,
+    )?;
+    let view = Shared::default();
+    let mut meter = Meter::load(dir.path(), view.clone());
+    assert!(view.lock().unwrap().record_domains);
+    meter.set_domains(Some(false))?;
+    let restored = Shared::default();
+    let mut updated = Meter::load(dir.path(), restored.clone());
+    let all = Scope::default();
+    let proxy = Scope {
+        feed: "feed-a".into(),
+        outbound: Outbound::Proxy,
+    };
+    let direct = Scope {
+        feed: String::new(),
+        outbound: Outbound::Direct,
+    };
+    {
+        let v = restored.lock().unwrap();
+        assert!(!v.record_domains);
+        assert_eq!(v.summary(&all).days[day], [100, 20]);
+        assert_eq!(v.summary(&proxy).days[day], [50, 15]);
+        assert!(v.summary(&direct).days.is_empty());
+        assert_eq!(v.ranking(&all, day, Ranking::Apps)["chrome.exe"], [90, 18]);
+        assert_eq!(
+            v.ranking(&all, day, Ranking::Domains(None))["example.com"],
+            [60, 12]
+        );
+        for scope in [proxy, direct] {
+            assert!(v.ranking(&scope, day, Ranking::Apps).is_empty());
+            assert!(v.ranking(&scope, day, Ranking::Domains(None)).is_empty());
+        }
+    }
+    updated.set_domains(None)?;
+    assert!(!std::fs::read_to_string(path)?.contains("example.com"));
+    assert_eq!(
+        restored.lock().unwrap().ranking(&all, day, Ranking::Apps)["chrome.exe"],
+        [90, 18]
+    );
+    Ok(())
+}
+#[test]
 fn listener_scope_is_controlled_by_user() -> Result<()> {
     let mut p = Profile {
         source: "allow-lan: true\nbind-address: '*'\nproxies: [{name: local, type: direct}]".into(),
@@ -69,7 +124,15 @@ fn loopback_traffic(proxy: bool) -> Result<()> {
     let core = Core::launch(dir.path(), &crate::test_core(), &p, false, false, port)?;
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(Duration::from_secs(4)))?;
-    write!(stream, "CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n")?;
+    let target = if proxy {
+        format!("video.example.com:{}", addr.port())
+    } else {
+        addr.to_string()
+    };
+    write!(
+        stream,
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
+    )?;
     let mut buf = [0u8; 512];
     let n = stream.read(&mut buf)?;
     ensure!(
@@ -92,7 +155,7 @@ fn loopback_traffic(proxy: bool) -> Result<()> {
                     ensure!(header.len() < 4096, "invalid CONNECT request");
                 }
                 // Group health probes can arrive before the test tunnel.
-                if !header.starts_with(format!("CONNECT {addr} ").as_bytes()) {
+                if !header.starts_with(format!("CONNECT {target} ").as_bytes()) {
                     continue;
                 }
                 peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
@@ -113,17 +176,43 @@ fn loopback_traffic(proxy: bool) -> Result<()> {
     let view = monitor::Shared::default();
     let mut meter = monitor::Meter::load(dir.path(), view.clone());
     meter.configure(&p);
+    meter.set_domains(Some(true))?;
     meter.tick(&core.api, false);
     let v = view.lock().unwrap();
     assert!(v.sample_error.is_empty());
-    if proxy {
-        assert_eq!(
-            v.feeds[&p.subscriptions[0].traffic_id()].session,
-            [2048, 1024]
-        );
+    let app = std::env::current_exe()?
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_lowercase();
+    let site = if proxy {
+        "example.com"
     } else {
-        assert!(v.feeds.is_empty());
-    }
+        "未识别域名"
+    };
+    let day = monitor::today();
+    use monitor::{Outbound, Ranking, Scope};
+    let scope = Scope {
+        feed: p.subscriptions[0].traffic_id(),
+        outbound: if proxy {
+            Outbound::Proxy
+        } else {
+            Outbound::Direct
+        },
+    };
+    assert_eq!(
+        v.ranking(&scope, &day, Ranking::Apps)[app.as_str()],
+        [2048, 1024]
+    );
+    assert_eq!(
+        v.ranking(&scope, &day, Ranking::Domains(Some(&app)))[site],
+        [2048, 1024]
+    );
+    assert_eq!(
+        v.ranking(&scope, &day, Ranking::Domains(None))[site],
+        [2048, 1024]
+    );
+    assert_eq!(v.summary(&scope).session, [2048, 1024]);
     assert_eq!(data["rows"][0]["port"], addr.port().to_string());
     assert!(data["up"].as_u64().unwrap() >= 1024 && data["down"].as_u64().unwrap() >= 2048);
     assert!(!monitor::tail(dir.path())?.is_empty());
