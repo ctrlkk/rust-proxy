@@ -40,13 +40,35 @@ jobs:
             throw "Tag $env:GITHUB_REF_NAME does not match $expected"
           }
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Ignore product version bumps, but keep dependency versions and features.
+      - name: Compute Cargo dependency cache key
+        id: deps
+        shell: python
+        run: |
+          import hashlib, json, os, pathlib, tomllib
+          manifest = tomllib.loads(pathlib.Path("Cargo.toml").read_text("utf-8"))
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text("utf-8"))
+          package = manifest["package"]
+          del package["version"]
+          for item in lock["package"]:
+              if item["name"] == package["name"] and "source" not in item:
+                  del item["version"]
+          data = json.dumps([manifest, lock], sort_keys=True).encode()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("hash=" + hashlib.sha256(data).hexdigest(), file=out)
+
+      - name: Restore Cargo dependencies
+        id: cargo-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target/release
-          key: windows-2025-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          key: windows-2025-${{ env.RUSTUP_TOOLCHAIN }}-deps-${{ steps.deps.outputs.hash }}
+          restore-keys: |
+            windows-2025-${{ env.RUSTUP_TOOLCHAIN }}-deps-
+            windows-2025-${{ env.RUSTUP_TOOLCHAIN }}-
 
       - name: Install Inno Setup 6.7.3
         run: |
@@ -62,6 +84,15 @@ jobs:
 
       - name: Check formatting, lint, test and build both packages
         run: .\build.ps1 -Check -Package -Installer -Iscc $env:ISCC
+
+      # The packages are already in dist. Leave only reusable dependencies in
+      # target/release for actions/cache's post-job save on a miss or fallback.
+      - name: Exclude client and core from dependency cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo clean --release --locked --target-dir target --package rust-proxy
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot clean application outputs' }
+          Remove-Item -LiteralPath target/release/mihomo.exe
 
       - name: Upload portable ZIP, installer and checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

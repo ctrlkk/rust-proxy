@@ -33,6 +33,8 @@ TUN 会更改路由和 DNS，可能影响 VPN 或远程连接。按需在「设�
 
 日常推送和 PR 不触发 CI。需要云端打包时，在 [Windows CI](https://github.com/ctrlkk/rust-proxy/actions/workflows/ci.yml) 选择 **Run workflow**。成功后从运行详情页的 **Artifacts** 下载便携版、安装包和校验文件，保留 7 天。手动运行不会发布 Release。
 
+Windows CI 按系统镜像、Rust 工具链和依赖配置缓存编译结果。只修改客户端版本号可复用同一个缓存；依赖变化时会尝试恢复同一工具链的最近缓存，由 Cargo 检查并重编受影响的部分。更新依赖后，可在 `main` 上手动运行一次，为后续版本标签预热缓存。
+
 发布时先提交并推送版本变更，确保 `Cargo.toml` 和 `Cargo.lock` 已同步。以下示例适用于 `version = "0.1.0"`：
 
 ```powershell
