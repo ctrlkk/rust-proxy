@@ -97,6 +97,19 @@ pub struct Settings {
 
 use super::design::{accent, card};
 impl Settings {
+    pub(super) fn dark(&self) -> bool {
+        match self.theme {
+            Theme::Dark => true,
+            Theme::Light => false,
+            Theme::System => winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+                .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+                .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
+                .is_ok_and(|value| value == 0),
+        }
+    }
+    pub(super) fn dirty(&self, saved: profile::Network) -> bool {
+        self.network.is_some_and(|draft| draft != saved)
+    }
     pub fn load(dir: &Path) -> Self {
         match fs::read(dir.join("settings.json")) {
             Ok(data) => serde_json::from_slice(&data).unwrap_or_else(|_| Self::warning()),
@@ -152,10 +165,9 @@ impl Settings {
             let mut hide = !self.exit_on_close;
             if super::design::switch(ui,ui.id().with("tray"),"关闭到托盘",&mut hide).changed() {
                 self.exit_on_close = !hide;
-                super::tray::set_enabled(hide);
                 self.persist(ui.ctx(),dir);
             }
-            ui.weak("关闭窗口后保持内核运行，右键托盘图标可退出。");
+            ui.weak("关闭到托盘时释放界面，保留内核运行。存在未保存的草稿时仅隐藏窗口。");
             if old != self.theme {
                 self.persist(ui.ctx(),dir);
             }

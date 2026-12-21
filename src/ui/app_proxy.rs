@@ -87,6 +87,13 @@ fn label(c: Change) -> &'static str {
     }
 }
 impl Panel {
+    pub(super) fn dirty(&self) -> bool {
+        self.confirm.is_some()
+            || self
+                .addresses
+                .iter()
+                .any(|a| a.custom || !a.extra.is_empty())
+    }
     pub fn poll(&mut self, ctx: &Context) {
         if let Some(job) = &self.worker {
             if !job.is_finished() {

@@ -133,6 +133,12 @@ pub struct Editor {
     url: String,
 }
 impl Editor {
+    pub(super) fn dirty(&self, feeds: &[Feed]) -> bool {
+        if let Some(feed) = self.editing.and_then(|i| feeds.get(i)) {
+            return self.name != feed.name || self.url != feed.url;
+        }
+        !self.name.is_empty() || !self.url.is_empty()
+    }
     pub fn show(&mut self, ui: &mut egui::Ui, feeds: &[Feed], running: bool) -> Option<Change> {
         let mut op = None;
         let editing = self.editing.is_some();

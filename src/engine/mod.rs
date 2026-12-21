@@ -222,18 +222,7 @@ fn set_kernel(
     state.switches.save(dir)
 }
 
-#[cfg(test)]
-fn run(dir: PathBuf, exe: PathBuf, state: State, rx: Receiver<Action>, tx: Sender<Event>) {
-    run_with_status(dir, exe, state, rx, tx, |_, _| {});
-}
-pub fn run_with_status(
-    dir: PathBuf,
-    exe: PathBuf,
-    mut state: State,
-    rx: Receiver<Action>,
-    tx: Sender<Event>,
-    mut status: impl FnMut(&State, bool),
-) {
+pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, tx: Sender<Event>) {
     let backup = dir.join("proxy.json");
     let path = dir.join("profile.json");
     let mut core: Option<Core> = None;
@@ -255,7 +244,6 @@ pub fn run_with_status(
             state.unresponsive = false;
             let restored = platform::restore(&backup);
             state.system = restored.is_err();
-            status(&state, false);
             let _ = tx.send(Event::Failure(
                 state.clone(),
                 if restored.is_err() {
@@ -316,7 +304,6 @@ pub fn run_with_status(
                 }
             }
             if last != (state.unresponsive, state.tun, state.system) || confirmed.is_some() {
-                status(&state, false);
                 let _ = tx.send(Event::Health {
                     confirmed,
                     unresponsive: state.unresponsive,
@@ -679,7 +666,6 @@ pub fn run_with_status(
         if tx.send(event).is_err() {
             break;
         }
-        status(&state, true);
     }
     if let Some(c) = &core {
         meter.tick(&c.api, true);

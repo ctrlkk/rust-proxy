@@ -89,6 +89,52 @@ fn totals_survive_reset_rollover_and_restart() -> Result<()> {
 type Days = BTreeMap<String, Bytes>;
 type Domains = Arc<BTreeMap<String, BTreeMap<String, Days>>>;
 
+#[test]
+fn desktop_snapshot_merges_sqlite_and_live_deltas() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let view = Shared::default();
+    let mut meter = Meter::load(dir.path(), view.clone());
+    meter.set_domains(Some(true))?;
+    let now = Instant::now();
+    let day = "2026-12-21";
+    for (i, n) in [10, 16].into_iter().enumerate() {
+        meter.record(
+            now + Duration::from_secs(i as u64),
+            day.into(),
+            [n, 0],
+            &[serde_json::json!([
+                "1",
+                "DIRECT",
+                "",
+                n,
+                0,
+                "App.exe",
+                "a.example.org"
+            ])],
+        );
+        if i == 0 {
+            meter.save();
+        }
+    }
+    let scope = Scope {
+        outbound: Outbound::Direct,
+        ..Scope::default()
+    };
+    let snapshot: Display = serde_json::from_slice(&serde_json::to_vec(&*view.lock().unwrap())?)?;
+    assert_eq!(snapshot.global.session, [16, 0]);
+    assert_eq!(snapshot.global.speed, [6, 0]);
+    assert_eq!(snapshot.summary(&scope).session, [16, 0]);
+    assert_eq!(
+        snapshot.ranking(&scope, day, Ranking::Apps)["app.exe"],
+        [16, 0]
+    );
+    assert_eq!(
+        snapshot.ranking(&scope, day, Ranking::Domains(Some("app.exe")))["example.org"],
+        [16, 0]
+    );
+    Ok(())
+}
+
 fn site(host: &str) -> String {
     let unknown = "未识别域名";
     if host.len() > 254 || host.contains(['/', '\\', '@', ':', '?', '#', '%']) {
@@ -282,11 +328,11 @@ pub struct Usage {
     pub days: Days,
     #[serde(skip)]
     pending: Days,
-    #[serde(skip)]
+    #[serde(default)]
     pub session: Bytes,
-    #[serde(skip)]
+    #[serde(default)]
     pub speed: Bytes,
-    #[serde(skip)]
+    #[serde(default)]
     pub history: VecDeque<Bytes>,
 }
 #[derive(
@@ -341,9 +387,10 @@ pub enum Ranking<'a> {
     Apps,
     Domains(Option<&'a str>),
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Display {
     pub global: Usage,
+    #[serde(with = "scope_list")]
     buckets: BTreeMap<Scope, Bucket>,
     pub record_domains: bool,
     pub retention: u32,
@@ -359,7 +406,26 @@ pub struct Display {
     pub logs: Arc<String>,
     pub sample_error: String,
     pub disk_error: String,
+    #[serde(skip)]
     pub details_until: Option<Instant>,
+}
+// JSON object keys cannot represent a (subscription, outbound) pair.
+mod scope_list {
+    use super::*;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<Scope, Bucket>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_seq(map.iter())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<Scope, Bucket>, D::Error> {
+        Ok(Vec::<(Scope, Bucket)>::deserialize(d)?
+            .into_iter()
+            .collect())
+    }
 }
 impl Display {
     pub fn has_domains(&self) -> bool {

@@ -1,5 +1,4 @@
-//! The native window owns the tray icon. Keep processing shell callbacks even
-//! while the renderer is suspended, without retaining a pointer to App.
+//! The background process owns an invisible native window and the tray icon.
 mod popup;
 use crate::engine::{Action, State};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -20,7 +19,6 @@ const CALLBACK: u32 = WM_APP + 471;
 const OPEN: u32 = WM_APP + 472;
 const EXIT: u32 = WM_APP + 473;
 const UPDATE: u32 = WM_APP + 474;
-const HIDE_INITIAL: u32 = WM_APP + 475;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 #[derive(Default, Clone, Copy, PartialEq)]
 struct View {
@@ -43,12 +41,10 @@ impl View {
     }
 }
 thread_local! {
-    static SILENT: Cell<bool> = const { Cell::new(false) };
-    static ENABLED: Cell<bool> = const { Cell::new(true) };
+    static KEEP_DRAFT: Cell<bool> = const { Cell::new(false) };
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
     static VIEW: Cell<View> = Cell::default();
-    static COMMANDS: std::cell::OnceCell<std::sync::mpsc::Sender<Action>> = const { std::cell::OnceCell::new() };
-    static UPDATES: std::cell::OnceCell<std::sync::mpsc::Receiver<(View,bool)>> = const { std::cell::OnceCell::new() };
+    static SIGNALS: std::cell::OnceCell<Signals> = const { std::cell::OnceCell::new() };
 }
 fn snapshot(s: &State) -> View {
     View {
@@ -60,15 +56,9 @@ fn snapshot(s: &State) -> View {
         ..View::default()
     }
 }
-pub fn pending() -> bool {
-    VIEW.get().busy
-}
-pub fn set_busy(busy: bool) {
-    VIEW.set(View { busy, ..VIEW.get() });
-}
-pub fn sync(ctx: &eframe::egui::Context, s: &State, busy: bool) {
+pub fn sync(dark: bool, s: &State, busy: bool) {
     update(View {
-        dark: ctx.style().visuals.dark_mode,
+        dark,
         busy,
         ..snapshot(s)
     });
@@ -83,24 +73,23 @@ fn update(v: View) {
         icon(h, NIM_ADD);
     }
 }
-pub fn set_enabled(value: bool) {
-    ENABLED.set(value);
+pub fn keep_draft(value: bool) {
+    KEEP_DRAFT.set(value);
 }
 
 #[test]
 fn tray_uses_effective_status_for_four_distinct_colors() {
-    let ctx = eframe::egui::Context::default();
     let mut state = State::default();
     state.switches.system = true;
     state.switches.tun = true;
-    sync(&ctx, &state, false);
+    sync(false, &state, false);
     assert_eq!(VIEW.get().appearance(), View::default().appearance());
     let mut colors = std::collections::HashSet::new();
     state.running = true;
     for (system, tun) in [(false, false), (true, false), (false, true), (true, true)] {
         state.system = system;
         state.tun = tun;
-        sync(&ctx, &state, false);
+        sync(false, &state, false);
         assert!(colors.insert(VIEW.get().appearance().0));
     }
     VIEW.set(View::default());
@@ -137,56 +126,93 @@ pub(super) fn notify_instance(exit: bool) -> bool {
         }
     }
 }
-pub fn install(
-    cc: &eframe::CreationContext<'_>,
-    settings: &super::settings::Settings,
-    commands: std::sync::mpsc::Sender<Action>,
-    position: Option<[i32; 2]>,
-) -> impl FnMut(&State, bool) + Send + use<> {
-    set_enabled(!settings.exit_on_close);
-    let h = attach(cc, position, settings.silent_start) as usize;
-    let (tx, rx) = std::sync::mpsc::channel();
-    COMMANDS.with(|c| {
-        let _ = c.set(commands);
-    });
-    UPDATES.with(|c| {
-        let _ = c.set(rx);
-    });
-    move |s, done| {
-        if h != 0 && tx.send((snapshot(s), done)).is_ok() {
-            unsafe {
-                PostMessageW(h as HWND, UPDATE, 0, 0);
-            }
-        }
+use super::host::Signal;
+#[derive(Clone)]
+pub(super) struct Signals(usize, std::sync::mpsc::Sender<Signal>);
+impl Signals {
+    pub fn send(&self, signal: Signal) -> bool {
+        self.1.send(signal).is_ok() && unsafe { PostMessageW(self.0 as HWND, UPDATE, 0, 0) != 0 }
     }
 }
-pub fn silent() -> bool {
-    SILENT.get()
+fn signal(s: Signal) {
+    SIGNALS.with(|cell| {
+        if let Some(tx) = cell.get() {
+            tx.send(s);
+        }
+    });
 }
-fn attach(cc: &eframe::CreationContext<'_>, position: Option<[i32; 2]>, silent: bool) -> HWND {
-    let Ok(handle) = cc.window_handle() else {
-        return null_mut();
-    };
-    let RawWindowHandle::Win32(win) = handle.as_raw() else {
-        return null_mut();
+pub(super) fn install(tx: std::sync::mpsc::Sender<Signal>) -> anyhow::Result<(Signals, bool)> {
+    unsafe {
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("Rust Proxy"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            std::ptr::null(),
+        );
+        anyhow::ensure!(!h.is_null(), "无法创建托盘窗口");
+        let restart = RegisterWindowMessageW(w!("TaskbarCreated"));
+        anyhow::ensure!(
+            restart != 0
+                && SetWindowSubclass(h, Some(proc), 1, restart as usize) != 0
+                && SetPropW(h, marker().as_ptr(), h) != 0,
+            "无法初始化托盘"
+        );
+        WINDOW.set(h);
+        let signals = Signals(h as usize, tx);
+        SIGNALS.with(|c| {
+            let _ = c.set(signals.clone());
+        });
+        Ok((signals, icon(h, NIM_ADD)))
+    }
+}
+pub(super) fn pump() -> bool {
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
+            return false;
+        }
+        if msg.message != UPDATE || msg.hwnd != WINDOW.get() {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        true
+    }
+}
+pub(super) fn uninstall() {
+    unsafe {
+        DestroyWindow(WINDOW.get());
+    }
+}
+pub(super) fn attach(
+    cc: &eframe::CreationContext<'_>,
+    position: Option<[i32; 2]>,
+) -> anyhow::Result<usize> {
+    let RawWindowHandle::Win32(win) = cc
+        .window_handle()
+        .map_err(|_| anyhow::anyhow!("无法获取窗口"))?
+        .as_raw()
+    else {
+        anyhow::bail!("无法获取窗口")
     };
     let h = win.hwnd.get() as HWND;
     if let Some(pos) = position {
         restore_position(h, pos);
     }
     unsafe {
-        let restart = RegisterWindowMessageW(w!("TaskbarCreated"));
-        if restart != 0 && SetWindowSubclass(h, Some(proc), 1, restart as usize) != 0 {
-            WINDOW.set(h);
-            SetPropW(h, marker().as_ptr(), h);
-            SILENT.set(icon(h, NIM_ADD) && silent);
-            if self::silent() {
-                cloak(h, true);
-            }
-            return h;
-        }
+        anyhow::ensure!(
+            SetWindowSubclass(h, Some(desktop_proc), 1, 0) != 0,
+            "无法初始化窗口"
+        );
     }
-    null_mut()
+    Ok(h as usize)
 }
 // Move before the first frame and before maximizing. Physical coordinates avoid
 // applying the primary display's scale to a window on another monitor.
@@ -282,18 +308,26 @@ fn icon(h: HWND, op: u32) -> bool {
         ok
     }
 }
-// Keep the initial ShowWindow call out of the compositor until it can be hidden.
-fn cloak(h: HWND, enabled: bool) {
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
-    let value = i32::from(enabled);
+pub(super) fn desktop(pid: u32, handle: usize, exit: bool) {
     unsafe {
-        DwmSetWindowAttribute(h, DWMWA_CLOAK as u32, std::ptr::from_ref(&value).cast(), 4);
+        let h = handle as HWND;
+        let mut owner = 0;
+        GetWindowThreadProcessId(h, &mut owner);
+        if owner == pid {
+            if !exit {
+                AllowSetForegroundWindow(pid);
+            }
+            PostMessageW(h, if exit { EXIT } else { OPEN }, 0, 0);
+        }
+    }
+}
+pub(super) fn error(text: &str) {
+    let text: Vec<_> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        MessageBoxW(null_mut(), text.as_ptr(), w!("Rust Proxy"), MB_ICONERROR);
     }
 }
 fn show(h: HWND) {
-    if SILENT.replace(false) {
-        cloak(h, false);
-    }
     unsafe {
         ShowWindow(
             h,
@@ -315,17 +349,80 @@ fn menu(h: HWND) {
         2 => unsafe {
             PostMessageW(h, EXIT, 0, 0);
         },
-        id @ (3 | 4) if !v.busy && !pending() => {
+        id @ (3 | 4) if !v.busy && !VIEW.get().busy => {
             let action = if id == 3 {
                 Action::System(!v.system)
             } else {
                 Action::Tun(!v.tun)
             };
-            set_busy(COMMANDS.with(|c| c.get().is_some_and(|tx| tx.send(action).is_ok())));
+            signal(Signal::Tray(action));
         }
         _ => {}
     }
 }
+unsafe extern "system" fn desktop_proc(
+    h: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_CLOSE if KEEP_DRAFT.get() => {
+                ShowWindow(h, SW_HIDE);
+                return 0;
+            }
+            OPEN => {
+                show(h);
+                return 0;
+            }
+            EXIT => {
+                KEEP_DRAFT.set(false);
+                ShowWindow(h, SW_SHOWNA);
+                return DefSubclassProc(h, WM_CLOSE, 0, 0);
+            }
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(h, Some(desktop_proc), id);
+            }
+            _ => (),
+        }
+        DefSubclassProc(h, msg, wp, lp)
+    }
+}
+#[test]
+fn close_keeps_a_draft_until_reopened_and_saved() {
+    // Use a small offscreen window to exercise the real Windows close path.
+    unsafe {
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("Draft test"),
+            WS_POPUP,
+            -32000,
+            -32000,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!h.is_null());
+        assert_ne!(SetWindowSubclass(h, Some(desktop_proc), 1, 0), 0);
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+        keep_draft(true);
+        SendMessageW(h, WM_CLOSE, 0, 0);
+        assert_ne!(IsWindow(h), 0);
+        assert_eq!(IsWindowVisible(h), 0);
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+        keep_draft(false);
+        SendMessageW(h, WM_CLOSE, 0, 0);
+        assert_eq!(IsWindow(h), 0);
+    }
+}
+
 // SAFETY: installed and removed on the window's UI thread. No borrowed state
 // crosses the callback boundary; restart is a registered Windows message id.
 unsafe extern "system" fn proc(
@@ -338,59 +435,17 @@ unsafe extern "system" fn proc(
 ) -> LRESULT {
     unsafe {
         match msg {
-            // eframe calls ShowWindow after painting. Hide after the transition,
-            // unless an explicit open already arrived from the tray.
-            WM_SHOWWINDOW | WM_WINDOWPOSCHANGED if silent() && IsWindowVisible(h) != 0 => {
-                PostMessageW(h, HIDE_INITIAL, 0, 0);
-            }
-            HIDE_INITIAL if silent() => {
-                ShowWindow(h, SW_HIDE);
-                return 0;
-            }
-            UPDATE => {
-                UPDATES.with(|c| {
-                    if let Some(rx) = c.get() {
-                        while let Ok((v, done)) = rx.try_recv() {
-                            let old = VIEW.get();
-                            update(View {
-                                dark: old.dark,
-                                busy: !done && old.busy,
-                                ..v
-                            });
-                        }
-                    }
-                });
-                return 0;
-            }
-            WM_CLOSE if ENABLED.get() => {
-                if icon(h, NIM_MODIFY) || icon(h, NIM_ADD) {
-                    ShowWindow(h, SW_HIDE);
-                } else {
-                    show(h);
-                    MessageBoxW(
-                        h,
-                        w!("无法创建托盘图标，请在设置中关闭「关闭到托盘」后退出。"),
-                        w!("Rust Proxy"),
-                        MB_OK,
-                    );
-                }
-                return 0;
-            }
             OPEN => {
-                show(h);
+                signal(Signal::Open);
                 return 0;
             }
-            EXIT => {
-                if IsWindowVisible(h) == 0 {
-                    cloak(h, true);
-                }
-                SILENT.set(false);
-                ShowWindow(h, SW_SHOWNA);
-                return DefSubclassProc(h, WM_CLOSE, 0, 0);
+            EXIT | WM_CLOSE => {
+                signal(Signal::Exit);
+                return 0;
             }
             CALLBACK => {
                 match lp as u32 {
-                    WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => show(h),
+                    WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => signal(Signal::Open),
                     WM_RBUTTONUP | WM_CONTEXTMENU => menu(h),
                     _ => {}
                 }
@@ -402,8 +457,8 @@ unsafe extern "system" fn proc(
                 RemoveWindowSubclass(h, Some(proc), id);
                 icon(h, NIM_DELETE);
             }
-            _ if msg as usize == restart && !icon(h, NIM_ADD) && IsWindowVisible(h) == 0 => {
-                show(h);
+            _ if msg as usize == restart && !icon(h, NIM_ADD) => {
+                signal(Signal::NoIcon);
             }
             _ => {}
         }

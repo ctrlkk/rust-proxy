@@ -4,6 +4,7 @@ mod app_proxy;
 mod dashboard;
 mod design;
 mod editor;
+mod host;
 mod maintenance;
 mod nodes;
 mod routing_ui;
@@ -18,15 +19,76 @@ use std::{
     collections::HashMap,
     fs,
     path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        OnceLock,
+        mpsc::{Receiver, TryRecvError},
+    },
     time::Duration,
 };
 
+// egui clones owned font bytes into ab_glyph. Borrow the system files instead,
+// so only the pages used for glyph lookup need to be resident.
+type FontFile = OnceLock<Option<(memmap2::Mmap, fs::File)>>;
+static ZH: FontFile = OnceLock::new();
+static ZH_BOLD: FontFile = OnceLock::new();
+static LATIN_BOLD: FontFile = OnceLock::new();
+
+fn system_font(cache: &'static FontFile, path: &str) -> Option<egui::FontData> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+    let (map, _) = cache
+        .get_or_init(|| {
+            let file = fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .open(path)
+                .ok()?;
+            // SAFETY: only installed Windows fonts are mapped. Keep the handle open
+            // denying writes for the lifetime of the mapping. Replacement by rename
+            // leaves the existing mapping backed by the original file.
+            let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+            Some((map, file))
+        })
+        .as_ref()?;
+    Some(egui::FontData::from_static(map))
+}
+
+#[test]
+fn installed_fonts_are_borrowed_and_render_glyphs() {
+    for (cache, path, text) in [
+        (&ZH, r"C:\Windows\Fonts\msyh.ttc", "订阅流量"),
+        (&ZH_BOLD, r"C:\Windows\Fonts\msyhbd.ttc", "节点选择"),
+        (&LATIN_BOLD, r"C:\Windows\Fonts\segoeuib.ttf", "Rust Proxy"),
+    ] {
+        if !std::path::Path::new(path).exists() {
+            continue;
+        }
+        let data = system_font(cache, path).expect("map installed font");
+        assert!(matches!(data.font, std::borrow::Cow::Borrowed(_)));
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("test".into(), data.into());
+        fonts
+            .families
+            .insert(egui::FontFamily::Proportional, vec!["test".into()]);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let _ = ctx.run(Default::default(), |ctx| {
+            assert!(ctx.fonts(|f| f.has_glyphs(&egui::FontId::proportional(16.), text)));
+        });
+    }
+}
+
 pub fn run() -> eframe::Result {
     maintenance::entry();
-    if tray::reopen() {
+    if std::env::args_os().nth(1).is_none_or(|s| s != "--ui") {
+        if let Err(e) = host::run() {
+            tray::error(&format!("启动失败：{e:#}"));
+        }
         return Ok(());
     }
+    let Ok(rx) = host::connect() else {
+        return Ok(());
+    };
     let (window, settings) = std::env::var_os("LOCALAPPDATA")
         .map(|root| {
             let dir = PathBuf::from(root).join("RustProxy");
@@ -35,7 +97,7 @@ pub fn run() -> eframe::Result {
         .unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_active(!settings.silent_start)
+            .with_active(true)
             .with_icon(design::app_icon())
             .with_inner_size(window.size)
             .with_min_inner_size(settings::Window::MIN),
@@ -46,23 +108,19 @@ pub fn run() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut fonts = egui::FontDefinitions::default();
-            if let Ok(data) = fs::read(r"C:\Windows\Fonts\msyh.ttc") {
-                fonts
-                    .font_data
-                    .insert("zh".into(), egui::FontData::from_owned(data).into());
+            if let Some(data) = system_font(&ZH, r"C:\Windows\Fonts\msyh.ttc") {
+                fonts.font_data.insert("zh".into(), data.into());
                 for family in fonts.families.values_mut() {
                     family.push("zh".into());
                 }
             }
             let mut headings = Vec::new();
-            for (name, path) in [
-                ("latin-bold", r"C:\Windows\Fonts\segoeuib.ttf"),
-                ("zh-bold", r"C:\Windows\Fonts\msyhbd.ttc"),
+            for (name, cache, path) in [
+                ("latin-bold", &LATIN_BOLD, r"C:\Windows\Fonts\segoeuib.ttf"),
+                ("zh-bold", &ZH_BOLD, r"C:\Windows\Fonts\msyhbd.ttc"),
             ] {
-                if let Ok(data) = fs::read(path) {
-                    fonts
-                        .font_data
-                        .insert(name.into(), egui::FontData::from_owned(data).into());
+                if let Some(data) = system_font(cache, path) {
+                    fonts.font_data.insert(name.into(), data.into());
                     headings.push(name.to_owned());
                 }
             }
@@ -80,7 +138,7 @@ pub fn run() -> eframe::Result {
                 s.text_styles
                     .insert(egui::TextStyle::Heading, design::heading(21.));
             });
-            Ok(match App::new(window, settings, cc) {
+            Ok(match App::new(window, settings, cc, rx) {
                 Ok(a) => {
                     a.settings.apply(&cc.egui_ctx);
                     Box::new(a) as Box<dyn eframe::App>
@@ -99,7 +157,7 @@ impl eframe::App for ErrorApp {
         });
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Page {
     Apps,
     Environment,
@@ -137,7 +195,9 @@ impl Page {
 struct App {
     proxies: app_proxy::Panel,
     activity: activity::Panel,
-    _lock: fs::File,
+    tray_available: bool,
+    last_poll: Option<std::time::Instant>,
+    polling: bool,
     dir: PathBuf,
     settings: settings::Settings,
     window: settings::Window,
@@ -147,9 +207,7 @@ struct App {
     service_checked: std::time::Instant,
     strategy: strategy::Options,
     strategy_msg: String,
-    tx: Sender<Action>,
-    rx: Receiver<Event>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    rx: Receiver<host::Reply>,
     s: State,
     page: Page,
     busy: bool,
@@ -167,12 +225,14 @@ struct App {
 }
 impl Drop for App {
     fn drop(&mut self) {
-        let _ = self.tx.send(Action::Quit);
         if self.window != self.saved_window {
             let _ = self.window.save(&self.dir);
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        if !std::thread::panicking() {
+            host::send(host::Request::Closed {
+                exit: self.settings.exit_on_close,
+                page: self.page,
+            });
         }
     }
 }
@@ -181,43 +241,37 @@ impl App {
         window: settings::Window,
         settings: settings::Settings,
         cc: &eframe::CreationContext<'_>,
+        rx: Receiver<host::Reply>,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
         let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("无法定位用户目录")?)
             .join("RustProxy");
-        fs::create_dir_all(&dir)?;
-        let lock = fs::File::create(dir.join("app.lock"))?;
-        lock.try_lock().context("已有实例正在运行")?;
-        platform::restore(&dir.join("proxy.json")).context("系统代理恢复失败")?;
-        platform::contain_children(true)?;
-        let p = profile::load(&dir.join("profile.json"))?;
-        let page = if p.source.is_empty() {
+        let host::Reply::Initial {
+            state,
+            busy,
+            msg,
+            error,
+            tray_available,
+            page,
+        } = rx.recv()?
+        else {
+            anyhow::bail!("后台握手失败")
+        };
+        let hwnd = tray::attach(cc, window.position)?;
+        anyhow::ensure!(host::send(host::Request::Ready(hwnd)), "后台连接失败");
+        let s = *state;
+        let p = &s.profile;
+        let page = page.unwrap_or(if p.source.is_empty() {
             Page::Subscriptions
         } else {
             Page::Home
-        };
-        let (tx, commands) = mpsc::channel();
-        let (events, rx) = mpsc::channel();
-        let switches = engine::Switches::load(&dir);
-        let warning = switches.is_err();
-        let s = State {
-            profile: p.clone(),
-            switches: switches.unwrap_or_default(),
-            ..Default::default()
-        };
-        let exe = std::env::current_exe()?.with_file_name("mihomo.exe");
-        let status = tray::install(cc, &settings, tx.clone(), window.position);
-        let thread = {
-            let dir = dir.clone();
-            let s = s.clone();
-            std::thread::spawn(move || {
-                engine::run_with_status(dir, exe, s, commands, events, status)
-            })
-        };
+        });
         let mut app = Self {
             proxies: Default::default(),
             activity: Default::default(),
-            _lock: lock,
+            tray_available,
+            last_poll: None,
+            polling: false,
             settings,
             window,
             saved_window: window,
@@ -227,18 +281,16 @@ impl App {
             strategy: p.strategy.clone(),
             strategy_msg: String::new(),
             dir,
-            tx,
             rx,
-            thread: Some(thread),
-            s,
             page,
-            busy: false,
-            error: false,
-            msg: "就绪".into(),
-            pending_kernel: None,
-            router: routing_ui::Editor::new(&p),
+            busy,
+            error,
+            msg,
+            pending_kernel: (busy && s.switches.kernel && !s.running).then_some(true),
+            router: routing_ui::Editor::new(p),
             feeds: Default::default(),
             scripts: scripts::Editor::new(&p.scripts),
+            s,
             group: String::new(),
             filter: String::new(),
             by_delay: false,
@@ -246,12 +298,6 @@ impl App {
             rules: vec![],
         };
         app.read_rules();
-        if warning {
-            app.error = true;
-            app.msg = "无法读取 switches.json，已安全关闭所有开关".into();
-        } else if app.s.switches.kernel {
-            app.send(Action::Kernel(true));
-        }
         Ok(app)
     }
     fn read_rules(&mut self) {
@@ -276,8 +322,7 @@ impl App {
             Action::Tun(false) if self.s.running => "正在关闭 TUN，等待虚拟网卡释放…",
             _ => "正在处理…",
         };
-        self.busy = self.tx.send(a).is_ok();
-        tray::set_busy(self.busy);
+        self.busy = host::send(host::Request::Action(a));
         if !self.busy {
             self.pending_kernel = None
         }
@@ -317,20 +362,41 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         // Apply after the initial client size. On Windows setting both in the
         // builder can leave the normal dimensions on a maximized window.
-        if !tray::silent() {
-            if std::mem::take(&mut self.maximize_on_start) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-            } else {
-                let zoom = ctx.zoom_factor();
-                ctx.input(|i| self.window.observe(i.viewport(), zoom));
-            }
+        if std::mem::take(&mut self.maximize_on_start) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        } else {
+            let zoom = ctx.zoom_factor();
+            ctx.input(|i| self.window.observe(i.viewport(), zoom));
         }
-        self.busy |= tray::pending();
-        while let Ok(e) = self.rx.try_recv() {
+        loop {
+            let e = match self.rx.try_recv() {
+                Ok(host::Reply::Event(e)) => *e,
+                Ok(host::Reply::Busy) => {
+                    self.busy = true;
+                    continue;
+                }
+                Ok(host::Reply::Speed(speed)) => {
+                    self.s.monitor.lock().unwrap().global.speed = speed;
+                    self.polling = false;
+                    continue;
+                }
+                Ok(host::Reply::Meter(display)) => {
+                    *self.s.monitor.lock().unwrap() = *display;
+                    self.polling = false;
+                    continue;
+                }
+                Ok(host::Reply::Initial { .. }) | Err(TryRecvError::Disconnected) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                Err(TryRecvError::Empty) => break,
+            };
             match e {
                 Event::Nodes(nodes) => self.s.nodes = nodes,
                 Event::Strategy(msg) => self.strategy_msg = msg,
-                Event::Done(s, msg) => {
+                Event::Done(mut s, msg) => {
+                    s.monitor = self.s.monitor.clone();
+                    self.last_poll = None;
                     self.scripts.finished(None);
                     self.pending_kernel = None;
                     let imported = self.s.profile.source != s.profile.source;
@@ -385,7 +451,8 @@ impl eframe::App for App {
                     }
                     self.s.system = system;
                 }
-                Event::Failure(s, msg) => {
+                Event::Failure(mut s, msg) => {
+                    s.monitor = self.s.monitor.clone();
                     self.scripts.finished(Some(&msg));
                     self.pending_kernel = None;
                     self.s = s;
@@ -398,7 +465,18 @@ impl eframe::App for App {
                 }
             }
         }
-        tray::sync(ctx, &self.s, self.busy);
+        if !self.polling
+            && self
+                .last_poll
+                .is_none_or(|last| last.elapsed() >= Duration::from_millis(900))
+        {
+            self.polling = host::send(host::Request::Poll {
+                traffic: self.page == Page::Traffic,
+                details: matches!(self.page, Page::Logs | Page::Connections),
+                dark: ctx.style().visuals.dark_mode,
+            });
+            self.last_poll = Some(std::time::Instant::now());
+        }
         self.proxies.poll(ctx);
         if self.service_checked.elapsed() >= Duration::from_secs(2) {
             self.service_status = service::status();
@@ -497,5 +575,15 @@ impl eframe::App for App {
                     });
                 });
             });
+        tray::keep_draft(
+            self.tray_available
+                && !self.settings.exit_on_close
+                && (self.scripts.dirty(&self.s)
+                    || self.router.dirty(&self.s.profile)
+                    || self.strategy != self.s.profile.strategy
+                    || self.feeds.dirty(&self.s.profile.subscriptions)
+                    || self.settings.dirty(self.s.profile.network)
+                    || self.proxies.dirty()),
+        );
     }
 }

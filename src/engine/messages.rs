@@ -9,6 +9,7 @@ use std::{fs, path::Path};
 
 #[cfg(test)]
 pub const PORT: u16 = 7890;
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Action {
     Network(crate::profile::Network),
     Scripts(Vec<crate::scripts::Script>, bool, String),
@@ -51,8 +52,9 @@ impl Switches {
         save(&dir.join("switches.json"), &self).context("保存开关状态失败")
     }
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct State {
+    #[serde(skip)]
     pub monitor: super::monitor::Shared,
     pub script_report: crate::scripts::Report,
     pub via_service: bool,
@@ -67,6 +69,7 @@ pub struct State {
     pub connections: Value,
     pub prediction: Option<(String, String, bool)>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Event {
     Nodes(Value),
     Strategy(String),

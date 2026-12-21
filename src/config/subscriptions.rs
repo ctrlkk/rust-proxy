@@ -117,6 +117,7 @@ impl Plan {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Change {
     Edit(Option<usize>, String, String),
     Refresh(Option<usize>),

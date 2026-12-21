@@ -87,7 +87,7 @@ pub fn apply(list: &[Script], name: &str, source: &mut String) -> Result<String>
     Ok(logs)
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Report {
     pub elapsed: Duration,
     pub log: String,

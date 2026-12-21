@@ -134,7 +134,7 @@ impl Editor {
         self.docs.swap(i, j);
         self.activate(j);
     }
-    fn dirty(&self, state: &State) -> bool {
+    pub(super) fn dirty(&self, state: &State) -> bool {
         !self
             .docs
             .iter()

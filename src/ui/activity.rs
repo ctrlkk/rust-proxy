@@ -4,10 +4,7 @@ use crate::engine::{
     monitor::{self, Bytes, Display, Outbound, Ranking, Scope},
 };
 use eframe::egui::*;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -49,13 +46,7 @@ fn sum(a: Bytes, b: &Bytes) -> Bytes {
 }
 impl Panel {
     pub fn show(&mut self, ui: &mut Ui, page: Page, s: &State) -> Option<Action> {
-        let v = {
-            let mut v = s.monitor.lock().unwrap();
-            if matches!(page, Page::Connections | Page::Logs) {
-                v.details_until = Some(Instant::now() + Duration::from_secs(2));
-            }
-            v.clone()
-        };
+        let v = s.monitor.lock().unwrap().clone();
         if !v.sample_error.is_empty() && page != Page::Logs {
             ui.colored_label(ui.visuals().error_fg_color, &v.sample_error);
         }

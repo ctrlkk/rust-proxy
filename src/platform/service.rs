@@ -426,7 +426,7 @@ fn maintain(action: &str, owner: &str) -> Result<()> {
     }
     bail!("服务已注销，请手动清理 {}", dir.display())
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum Maintenance {
     Upgrade,
     Install,

@@ -88,6 +88,9 @@ fn current_exit(state: &State, mut target: String) -> String {
     chain.join(" → ")
 }
 impl Editor {
+    pub(super) fn dirty(&self, profile: &Profile) -> bool {
+        self.draft != profile.routes || !self.exchange.is_empty() || !self.value.is_empty()
+    }
     pub fn new(p: &Profile) -> Self {
         let mut e = Self {
             draft: p.routes.clone(),
@@ -413,6 +416,7 @@ impl Editor {
                 }
                 if self.edit.is_some() && ui.button("取消").clicked() {
                     self.edit = None;
+                    self.value.clear();
                 }
             });
             ui.horizontal_wrapped(|ui| {
