@@ -49,7 +49,7 @@ impl Drop for Core {
                 let _ = logger.join();
             }
         } else if let Some(s) = &self.api.service {
-            let _ = s.call(Request::Stop);
+            s.shutdown();
         }
     }
 }
@@ -57,9 +57,12 @@ fn free_port() -> Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 impl Core {
-    fn remote(p: &Profile, tun: bool) -> Result<Self> {
+    fn remote(p: &Profile) -> Result<Self> {
         let client = service::Client::connect()?;
-        client.call(Request::Launch(p.for_service(), tun))?;
+        if let Err(e) = client.call(Request::Launch(p.for_service(), true)) {
+            client.shutdown();
+            return Err(e);
+        }
         Ok(Self {
             logger: None,
             regional: HashMap::new(),
@@ -171,6 +174,19 @@ impl Core {
     }
 }
 
+fn needs_service(tun: bool, status: impl FnOnce() -> service::Status) -> Result<bool> {
+    if !tun {
+        return Ok(false);
+    }
+    match status() {
+        service::Status::Missing if platform::admin() => Ok(false),
+        service::Status::Missing => bail!("请先在设置中安装系统服务，或以管理员身份运行"),
+        service::Status::Legacy => bail!("请先在设置中更新旧版服务"),
+        service::Status::Unknown => bail!("无法查询 TUN 服务状态"),
+        _ => Ok(true),
+    }
+}
+
 fn set_kernel(
     dir: &Path,
     exe: &Path,
@@ -184,17 +200,12 @@ fn set_kernel(
         ensure!(!state.profile.source.is_empty(), "请先添加订阅");
         state.profile.network.check()?;
         let port = state.profile.network.port;
-        let status = service::status();
-        ensure!(
-            status != service::Status::Legacy || !state.switches.tun,
-            "请先在「设置 → 系统服务」更新服务，再启动 TUN"
-        );
         let mut active = state.profile.clone();
         if active.scripts.iter().any(|s| s.enabled) {
             active.compose()?;
         }
-        let c = if status == service::Status::Running {
-            Core::remote(&active, state.switches.tun).context("服务模式启动失败")?
+        let c = if needs_service(state.switches.tun, service::status)? {
+            Core::remote(&active).context("TUN 服务启动失败")?
         } else {
             Core::launch(dir, exe, &active, state.switches.tun, false, port)?
         };
@@ -579,11 +590,33 @@ pub fn run(dir: PathBuf, exe: PathBuf, mut state: State, rx: Receiver<Action>, t
                 }
                 Action::Tun(on) => {
                     pending_tun = None;
-                    if let Some(c) = &core {
+                    if let Some(c) = &core
+                        && (on != state.tun || (!on && state.via_service))
+                    {
                         // Both the tray and the overview go through this queue.
                         // Let the previous Windows adapter teardown settle.
                         if let Some(last) = last_tun_change {
                             thread::sleep(Duration::from_secs(1).saturating_sub(last.elapsed()));
+                        }
+                        if state.via_service || needs_service(on, service::status)? {
+                            meter.tick(&c.api, true);
+                            let previous = state.switches.tun;
+                            set_kernel(&dir, &exe, &mut state, &mut core, false)?;
+                            meter.stop();
+                            state.switches.tun = on;
+                            if let Err(error) = set_kernel(&dir, &exe, &mut state, &mut core, true)
+                            {
+                                if core.is_some() {
+                                    return Err(error);
+                                }
+                                state.switches.tun = previous;
+                                set_kernel(&dir, &exe, &mut state, &mut core, true).with_context(
+                                    || format!("TUN 切换失败：{error:#}；恢复原模式也失败"),
+                                )?;
+                                return Err(error.context("TUN 切换失败，已恢复原模式"));
+                            }
+                            last_tun_change = Some(Instant::now());
+                            return Ok("TUN 模式已切换");
                         }
                         let result = c.api.set_tun(on);
                         last_tun_change = Some(Instant::now());

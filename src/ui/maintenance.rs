@@ -1,5 +1,5 @@
-//! Installer commands run as the interactive user. Only service removal uses UAC.
-use super::{platform, service, tray};
+//! Installer commands for the current user's preferences and proxy settings.
+use super::{platform, tray};
 use anyhow::{Context, Result};
 use std::{fs, path::Path, time::Duration};
 
@@ -64,7 +64,6 @@ fn run(action: &str) -> Result<()> {
                 }
             }
         }
-        "--uninstall-service" => service::elevate(service::Maintenance::Remove)?,
         _ => (),
     }
     Ok(())
@@ -74,21 +73,15 @@ pub(super) fn entry() {
     let Some(arg) = std::env::args_os().nth(1) else {
         return;
     };
-    match arg.to_str() {
-        Some("--service-present") => {
-            std::process::exit(i32::from(service::status() == service::Status::Missing))
-        }
-        Some(
-            action @ ("--check-idle"
-            | "--shutdown"
-            | "--prepare-uninstall"
-            | "--restore-app-proxies"
-            | "--clear-preferences"
-            | "--uninstall-service"),
-        ) => {
-            std::process::exit(i32::from(run(action).is_err()));
-        }
-        _ => (),
+    if let Some(
+        action @ ("--check-idle"
+        | "--shutdown"
+        | "--prepare-uninstall"
+        | "--restore-app-proxies"
+        | "--clear-preferences"),
+    ) = arg.to_str()
+    {
+        std::process::exit(i32::from(run(action).is_err()));
     }
 }
 

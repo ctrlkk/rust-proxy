@@ -168,15 +168,7 @@ impl Api {
             .context("无法读取 TUN 状态")
     }
     pub(super) fn set_tun(&self, on: bool) -> Result<()> {
-        if let Some(s) = &self.service {
-            return match s.call(Request::Tun(on)) {
-                Ok(_) => Ok(()),
-                // An older v3 service may give up after 3 seconds even though
-                // the adapter is still being created. Never replay its PATCH.
-                Err(e) if e.to_string().contains("/configs") => self.confirm_tun(on, true),
-                Err(e) => Err(e),
-            };
-        }
+        ensure!(self.service.is_none(), "切换 TUN 需要更换内核进程");
         ensure!(
             !on || platform::admin(),
             "请停止内核并在设置中安装服务，或以管理员身份运行"

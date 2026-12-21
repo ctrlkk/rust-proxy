@@ -1,4 +1,4 @@
-use super::{Action, App, Page, design::*, service};
+use super::{Action, App, Page, design::*};
 use eframe::egui::*;
 
 impl Page {
@@ -271,13 +271,7 @@ impl App {
             ) {
                 self.send(Action::System(!prefs.system));
             }
-            let hint = if self.s.via_service
-                || (!running && self.service_status == service::Status::Running)
-            {
-                "系统服务已就绪，可直接切换 TUN。"
-            } else {
-                "使用 TUN 需要系统服务或管理员权限。"
-            };
+            let hint = "需要系统服务或管理员权限。切换时可能重启内核。";
             let tun = if running { self.s.tun } else { prefs.tun };
             if toggle_card(
                 &mut cols[1],
@@ -294,17 +288,6 @@ impl App {
                 self.send(Action::Tun(!tun));
             }
         });
-        if self.service_status == service::Status::Legacy {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    "检测到旧版服务，使用 TUN 前请更新。",
-                );
-                if ui.link("前往设置").clicked() {
-                    self.page = Page::Settings;
-                }
-            });
-        }
         card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {

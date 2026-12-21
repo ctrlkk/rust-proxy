@@ -39,6 +39,7 @@ const PIPE: &str = r"\\.\pipe\RustProxyTunnel-v3";
 const HOST: &str = "rust-proxy-service.exe";
 const HASH: &str = include_str!("../../assets/mihomo.sha256");
 const LIMIT: usize = 32 * 1024 * 1024;
+mod location;
 
 pub fn node_name(name: &str) -> Result<()> {
     ensure!(
@@ -251,20 +252,17 @@ pub enum Status {
     Unknown,
 }
 pub fn status() -> Status {
-    match open(ServiceAccess::QUERY_STATUS).and_then(|s| s.query_status()) {
-        Ok(s) => match s.current_state {
-            ServiceState::Running
-                if unsafe {
-                    WaitNamedPipeW(windows_sys::w!(r"\\.\pipe\RustProxyTunnel-v1"), 1) != 0
-                        || WaitNamedPipeW(windows_sys::w!(r"\\.\pipe\RustProxyTunnel-v2"), 1) != 0
-                } =>
-            {
-                Status::Legacy
-            }
+    match open(ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG).and_then(|s| {
+        if s.query_config()?.start_type != ServiceStartType::OnDemand {
+            return Ok(Status::Legacy);
+        }
+        Ok(match s.query_status()?.current_state {
             ServiceState::Running => Status::Running,
             ServiceState::Stopped => Status::Stopped,
             _ => Status::Changing,
-        },
+        })
+    }) {
+        Ok(status) => status,
         Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => Status::Missing,
         Err(_) => Status::Unknown,
     }
@@ -283,50 +281,102 @@ fn wait(s: &Service, expected: ServiceState) -> Result<()> {
         thread::sleep(Duration::from_millis(150));
     }
 }
-fn start(s: &Service) -> Result<()> {
-    s.start::<&str>(&[])?;
-    wait(s, ServiceState::Running)
+fn installed() -> Result<bool> {
+    use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE);
+    match key.open_subkey(r"Software\RustProxy") {
+        Ok(k) => Ok(k.get_value::<OsString, _>("Client")? == std::env::current_exe()?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+fn service_info(dir: &Path) -> Result<ServiceInfo> {
+    let exe = std::env::current_exe()?;
+    verify(&exe.with_file_name("mihomo.exe"))?;
+    let host = if installed()? {
+        exe
+    } else {
+        // Portable and per-user executables may reside in user-writable directories.
+        for name in [HOST, "mihomo.exe"] {
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            let source = if name == HOST {
+                exe.clone()
+            } else {
+                exe.with_file_name(name)
+            };
+            io::copy(&mut File::open(source)?, &mut tmp)?;
+            if name != HOST {
+                verify(tmp.path())?;
+            }
+            tmp.persist(dir.join(name))?;
+        }
+        dir.join(HOST)
+    };
+    Ok(ServiceInfo {
+        name: NAME.into(),
+        display_name: "Rust Proxy Tunnel".into(),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type: ServiceStartType::OnDemand,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: host,
+        launch_arguments: vec!["--service".into()],
+        dependencies: vec![],
+        account_name: None,
+        account_password: None,
+    })
+}
+fn grant_start(s: &Service, owner: &str) -> Result<()> {
+    check_sid(owner)?;
+    // Only query and start for the pipe owner; the service stops itself.
+    secured(
+        &format!("D:(A;;0xf01ff;;;SY)(A;;0xf01ff;;;BA)(A;;CCLCRP;;;{owner})(A;;CCLC;;;AU)"),
+        |attr| unsafe {
+            let mut acl = null_mut();
+            let mut present = 0;
+            let mut defaulted = 0;
+            ensure!(
+                GetSecurityDescriptorDacl(
+                    attr.lpSecurityDescriptor,
+                    &mut present,
+                    &mut acl,
+                    &mut defaulted
+                ) != 0
+                    && present != 0
+                    && !acl.is_null(),
+                "服务权限无效"
+            );
+            let code = SetSecurityInfo(
+                s.raw_handle().cast(),
+                SE_SERVICE,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                acl,
+                null_mut(),
+            );
+            if code != 0 {
+                return Err(io::Error::from_raw_os_error(code as i32).into());
+            }
+            Ok(())
+        },
+    )
 }
 fn install(owner: &str) -> Result<()> {
     check_sid(owner)?;
     ensure!(status() == Status::Missing, "服务已经存在");
     let dir = install_dir()?;
-    let exe = std::env::current_exe()?;
-    let mihomo = exe.with_file_name("mihomo.exe");
-    verify(&mihomo)?;
     private_dir(&dir).context("无法创建受保护安装目录，请检查是否存在同名目录")?;
     let result = (|| -> Result<()> {
-        // Write new files so they inherit the private directory's DACL.
-        for (from, name) in [(exe, HOST), (mihomo, "mihomo.exe")] {
-            io::copy(
-                &mut File::open(from)?,
-                &mut File::create_new(dir.join(name))?,
-            )?;
-        }
-        verify(&dir.join("mihomo.exe"))?;
+        let info = service_info(&dir)?;
         fs::write(dir.join("owner.sid"), owner)?;
+        fs::write(
+            dir.join("host.path"),
+            info.executable_path.to_str().context("服务路径无效")?,
+        )?;
         let manager =
             ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CREATE_SERVICE)?;
-        let s = manager.create_service(
-            &ServiceInfo {
-                name: NAME.into(),
-                display_name: "Rust Proxy Tunnel".into(),
-                service_type: ServiceType::OWN_PROCESS,
-                start_type: ServiceStartType::AutoStart,
-                error_control: ServiceErrorControl::Normal,
-                executable_path: dir.join(HOST),
-                launch_arguments: vec!["--service".into()],
-                dependencies: vec![],
-                account_name: None,
-                account_password: None,
-            },
-            ServiceAccess::START
-                | ServiceAccess::QUERY_STATUS
-                | ServiceAccess::DELETE
-                | ServiceAccess::STOP,
-        )?;
-        if let Err(e) = start(&s) {
-            let _ = s.stop();
+        let s = manager.create_service(&info, ServiceAccess::WRITE_DAC | ServiceAccess::DELETE)?;
+        if let Err(e) = grant_start(&s, owner) {
             let _ = s.delete();
             return Err(e);
         }
@@ -337,84 +387,100 @@ fn install(owner: &str) -> Result<()> {
     }
     result
 }
-fn upgrade(dir: &Path, s: &Service, owner: &str) -> Result<()> {
-    check_sid(owner)?;
-    ensure!(
-        fs::read_to_string(dir.join("owner.sid"))? == owner,
-        "请使用原安装账户更新"
-    );
-    verify(&dir.join("mihomo.exe"))?;
-    let host = dir.join(HOST);
-    let mut staged = tempfile::Builder::new().suffix(".exe").tempfile_in(dir)?;
-    io::copy(
-        &mut File::open(std::env::current_exe()?)?,
-        staged.as_file_mut(),
-    )?;
-    staged.as_file().sync_all()?;
-    let backup = dir.join(format!("previous-{}.exe", rand::random::<u64>()));
-    let was_running = s.query_status()?.current_state == ServiceState::Running;
-    if was_running {
-        s.stop()?;
-        wait(s, ServiceState::Stopped)?;
+fn matches_host(command: &Path, host: &Path) -> bool {
+    let command = command.to_string_lossy();
+    command == format!("\"{}\" --service", host.display())
+        || command == format!("{} --service", host.display())
+}
+
+// A per-user upgrade only maintains the protected copy. It must never
+// redirect a machine-wide service to an executable in a user's profile.
+fn sync_user_service() -> Result<()> {
+    let s = match open(ServiceAccess::QUERY_CONFIG) {
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => return Ok(()),
+        result => result?,
+    };
+    if matches_host(
+        &s.query_config()?.executable_path,
+        &install_dir()?.join(HOST),
+    ) {
+        elevate(Maintenance::Upgrade)?;
     }
-    if let Err(e) = fs::rename(&host, &backup) {
-        if was_running {
-            let _ = start(s);
-        }
-        return Err(e.into());
-    }
-    let result = (|| -> Result<()> {
-        drop(staged.persist_noclobber(&host)?);
-        start(s)
-    })();
-    if let Err(e) = result {
-        if s.query_status()?.current_state != ServiceState::Stopped {
-            let _ = s.stop();
-            wait(s, ServiceState::Stopped)?;
-        }
-        fs::rename(&backup, &host).context("旧服务程序恢复失败")?;
-        if was_running {
-            start(s)?;
-        }
-        bail!("服务更新失败，已回退：{e:#}")
-    }
-    let _ = fs::remove_file(backup);
     Ok(())
 }
+
 fn maintain(action: &str, owner: &str) -> Result<()> {
     ensure!(platform::admin(), "需要管理员权限");
     if action == "install" {
         return install(owner);
     }
     ensure!(
-        matches!(action, "restart" | "remove" | "upgrade"),
+        matches!(
+            action,
+            "prepare" | "sync" | "unregister" | "remove" | "upgrade"
+        ),
         "未知操作"
     );
+    if matches!(action, "prepare" | "sync" | "unregister") && status() == Status::Missing {
+        return Ok(());
+    }
     let dir = install_dir()?;
     let s = open(
         ServiceAccess::STOP
-            | ServiceAccess::START
+            | ServiceAccess::WRITE_DAC
+            | ServiceAccess::CHANGE_CONFIG
             | ServiceAccess::QUERY_STATUS
             | ServiceAccess::DELETE
             | ServiceAccess::QUERY_CONFIG,
     )?;
     let config = s.query_config()?;
-    ensure!(
-        config.executable_path.to_string_lossy()
-            == format!("\"{}\" --service", dir.join(HOST).display())
-            || config.executable_path.to_string_lossy()
-                == format!("{} --service", dir.join(HOST).display()),
-        "服务路径不符"
-    );
-    if action == "upgrade" {
-        return upgrade(&dir, &s, owner);
+    let host = match fs::read_to_string(dir.join("host.path")) {
+        Ok(path) => PathBuf::from(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => dir.join(HOST),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(matches_host(&config.executable_path, &host), "服务路径不符");
+    if action == "unregister" && host != std::env::current_exe()? {
+        return Ok(());
     }
-    if s.query_status()?.current_state != ServiceState::Stopped {
-        s.stop()?;
+    let sid = fs::read_to_string(dir.join("owner.sid"))?;
+    check_sid(&sid)?;
+    if action == "upgrade" {
+        ensure!(sid == owner, "请使用原安装账户更新");
+        ensure!(
+            host == dir.join(HOST) || installed()?,
+            "请使用安装版更新服务"
+        );
+    }
+    let state = s.query_status()?.current_state;
+    if state != ServiceState::Stopped {
+        if state != ServiceState::StopPending {
+            s.stop()?;
+        }
         wait(&s, ServiceState::Stopped)?;
     }
-    if action == "restart" {
-        return start(&s);
+    if action == "prepare" {
+        return Ok(());
+    }
+    if matches!(action, "upgrade" | "sync") {
+        ensure!(action != "sync" || installed()?, "安装路径未注册");
+        let info = service_info(&dir)?;
+        let mut path = tempfile::NamedTempFile::new_in(&dir)?;
+        path.write_all(
+            info.executable_path
+                .to_str()
+                .context("服务路径无效")?
+                .as_bytes(),
+        )?;
+        grant_start(&s, &sid)?;
+        s.change_config(&info)?;
+        path.persist(dir.join("host.path"))?;
+        if info.executable_path != dir.join(HOST) {
+            for file in [HOST, "mihomo.exe"] {
+                let _ = fs::remove_file(dir.join(file));
+            }
+        }
+        return Ok(());
     }
     s.delete()?;
     drop(s);
@@ -430,14 +496,12 @@ fn maintain(action: &str, owner: &str) -> Result<()> {
 pub enum Maintenance {
     Upgrade,
     Install,
-    Restart,
     Remove,
 }
 pub fn elevate(action: Maintenance) -> Result<()> {
     let verb = match action {
         Maintenance::Upgrade => "upgrade",
         Maintenance::Install => "install",
-        Maintenance::Restart => "restart",
         Maintenance::Remove => "remove",
     };
     if verb == "install" {
@@ -474,9 +538,20 @@ pub fn elevate(action: Maintenance) -> Result<()> {
 pub fn entry() {
     let args: Vec<_> = std::env::args_os().collect();
     match args.get(1).and_then(|x| x.to_str()) {
+        Some("--check-install-dir") if args.len() == 3 => {
+            std::process::exit(i32::from(location::prepare(Path::new(&args[2])).is_err()))
+        }
         Some("--service") => std::process::exit(i32::from(
             service_dispatcher::start(NAME, ffi_service).is_err(),
         )),
+        Some("--setup-service") if args.len() == 3 => {
+            let result = if args[2] == "sync-user" {
+                sync_user_service()
+            } else {
+                maintain(&args[2].to_string_lossy(), "")
+            };
+            std::process::exit(i32::from(result.is_err()))
+        }
         Some("--maintain") if args.len() == 4 => {
             let result = maintain(&args[2].to_string_lossy(), &args[3].to_string_lossy());
             if let Err(e) = &result {
@@ -511,7 +586,6 @@ pub enum Request {
     Configs,
     Nodes,
     Mode(usize),
-    Tun(bool),
     Select(String, String),
     Delay(String),
     Batch(Vec<String>),
@@ -537,11 +611,23 @@ fn read_frame<T: DeserializeOwned>(mut stream: impl Read) -> Result<T> {
 pub struct Client(Arc<Mutex<File>>);
 impl Client {
     pub fn connect() -> Result<Self> {
-        let pid = open(ServiceAccess::QUERY_STATUS)?
-            .query_status()?
-            .process_id
-            .context("服务未运行")?;
+        let s = open(ServiceAccess::QUERY_STATUS | ServiceAccess::START)
+            .context("请在设置中安装或更新系统服务，并使用安装账户开启 TUN")?;
+        if s.query_status()?.current_state == ServiceState::StopPending {
+            wait(&s, ServiceState::Stopped)?;
+        }
+        if s.query_status()?.current_state == ServiceState::Stopped {
+            s.start::<&str>(&[])?;
+        }
+        wait(&s, ServiceState::Running)?;
+        let pid = s.query_status()?.process_id.context("服务未运行")?;
         Self::open_pipe(PIPE, pid)
+    }
+    pub fn shutdown(&self) {
+        let _ = self.call(Request::Stop);
+        if let Ok(s) = open(ServiceAccess::QUERY_STATUS) {
+            let _ = wait(&s, ServiceState::Stopped);
+        }
     }
     fn open_pipe(name: &str, pid: u32) -> Result<Self> {
         let file = OpenOptions::new()
@@ -595,31 +681,18 @@ pub fn receive(file: &File) -> Result<Request> {
 pub fn reply(file: &File, answer: Result<Value>) -> Result<()> {
     write_frame(file, &answer.map_err(|e| format!("{e:#}")))
 }
-fn listen(file: File, dir: PathBuf) {
-    loop {
-        let h = file.as_raw_handle();
-        if unsafe { ConnectNamedPipe(h, null_mut()) } == 0
-            && io::Error::last_os_error().raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32)
-        {
-            unsafe {
-                DisconnectNamedPipe(h);
-            }
-            thread::sleep(Duration::from_millis(100));
-            continue;
-        }
-        engine::serve(&file, &dir);
-        unsafe {
-            DisconnectNamedPipe(h);
-        }
-    }
-}
 define_windows_service!(ffi_service, service_main);
 fn service_main(_: Vec<OsString>) {
+    enum Signal {
+        Connected,
+        Stop,
+    }
     let (tx, rx) = mpsc::channel();
+    let worker = tx.clone();
     let Ok(handle) = service_control_handler::register(NAME, move |control| {
         match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
-                let _ = tx.send(());
+                let _ = tx.send(Signal::Stop);
             }
             ServiceControl::Interrogate => (),
             _ => return ServiceControlHandlerResult::NotImplemented,
@@ -646,14 +719,28 @@ fn service_main(_: Vec<OsString>) {
     let result = (|| -> Result<()> {
         platform::contain_children(false)?;
         let dir = install_dir()?;
-        verify(&dir.join("mihomo.exe"))?;
+        let exe = std::env::current_exe()?.with_file_name("mihomo.exe");
+        verify(&exe)?;
         let file = listener(&fs::read_to_string(dir.join("owner.sid"))?, PIPE)?;
         let data = dir.join("data");
         fs::create_dir_all(&data)?;
-        let worker = thread::spawn(move || listen(file, data));
+        thread::spawn(move || {
+            let h = file.as_raw_handle();
+            if unsafe { ConnectNamedPipe(h, null_mut()) } != 0
+                || io::Error::last_os_error().raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32)
+            {
+                let _ = worker.send(Signal::Connected);
+                engine::serve(&file, &data, &exe);
+            }
+            let _ = worker.send(Signal::Stop);
+        });
         report(ServiceState::Running, 0)?;
-        while rx.recv_timeout(Duration::from_secs(1)).is_err() {
-            ensure!(!worker.is_finished(), "服务线程已退出");
+        // A client can disappear between StartService and opening the pipe.
+        if matches!(
+            rx.recv_timeout(Duration::from_secs(30)),
+            Ok(Signal::Connected)
+        ) {
+            let _ = rx.recv();
         }
         Ok(())
     })();
@@ -663,6 +750,24 @@ fn service_main(_: Vec<OsString>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn user_upgrade_only_targets_the_private_host() {
+        let host = Path::new(r"C:\Program Files\RustProxyTunnel\rust-proxy-service.exe");
+        assert!(matches_host(
+            Path::new(r#""C:\Program Files\RustProxyTunnel\rust-proxy-service.exe" --service"#),
+            host
+        ));
+        assert!(!matches_host(
+            Path::new(r#""C:\Program Files\RustProxy\rust-proxy.exe" --service"#),
+            host
+        ));
+        assert!(!matches_host(
+            Path::new(
+                r#""C:\Program Files\RustProxyTunnel\rust-proxy-service.exe" --service extra"#
+            ),
+            host
+        ));
+    }
     #[test]
     fn reject_untrusted_input() {
         assert!(check_sid("S-1-5-21-1-2-3-1000").is_ok());
@@ -700,7 +805,7 @@ mod tests {
                     Some(ERROR_PIPE_CONNECTED as i32)
                 );
             }
-            engine::serve(&file, &work);
+            engine::serve(&file, &work, &exe);
         });
         let client = Client::open_pipe(&name, std::process::id())?;
         assert_eq!(client.call(Request::Alive)?, false);
@@ -730,10 +835,7 @@ mod tests {
             client.call(Request::Nodes)?["proxies"]["GLOBAL"]["now"],
             "test"
         );
-        client.call(Request::Stop)?;
-        assert_eq!(client.call(Request::Alive)?, false);
-        client.call(Request::Launch(p, false))?;
-        drop(client);
+        let _ = client.call(Request::Stop);
         worker.join().unwrap();
         assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
         Ok(())

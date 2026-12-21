@@ -9,14 +9,14 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
-fn dispatch(req: Request, core: &mut Option<Core>, dir: &Path) -> Result<Value> {
+fn dispatch(req: Request, core: &mut Option<Core>, dir: &Path, exe: &Path) -> Result<Value> {
     match req {
         Request::Launch(p, tun) => {
             ensure!(core.is_none(), "服务内核已在运行");
             service::validate(&p)?;
             p.network.check()?;
-            let exe = dir.parent().context("无服务目录")?.join("mihomo.exe");
-            *core = Some(Core::launch(dir, &exe, &p, tun, false, p.network.port)?);
+            ensure!(tun || cfg!(test), "服务仅支持 TUN");
+            *core = Some(Core::launch(dir, exe, &p, tun, false, p.network.port)?);
             Ok(Value::Null)
         }
         Request::Stop => {
@@ -42,15 +42,13 @@ fn dispatch(req: Request, core: &mut Option<Core>, dir: &Path) -> Result<Value> 
                 Request::Logs => Ok(Value::String(super::monitor::tail(dir)?)),
                 Request::Lookup(name, host) => {
                     ensure!(host.len() <= 512 && name.len() < 100, "查询长度超限");
-                    let exe = dir.parent().context("服务目录无效")?.join("mihomo.exe");
                     Ok(serde_json::to_value(crate::routing::lookup(
-                        dir, &exe, &name, &host,
+                        dir, exe, &name, &host,
                     )?)?)
                 }
                 Request::Configs => Ok(json!({"tun":{"enable":api.tun_enabled()?}})),
                 Request::Nodes => api.get("/proxies"),
                 Request::Mode(i) => api.set_mode(i).map(|_| Value::Null),
-                Request::Tun(on) => api.set_tun(on).map(|_| Value::Null),
                 Request::Select(group, name) => {
                     service::node_name(&group)?;
                     service::node_name(&name)?;
@@ -80,10 +78,11 @@ fn dispatch(req: Request, core: &mut Option<Core>, dir: &Path) -> Result<Value> 
         }
     }
 }
-pub fn serve(file: &fs::File, dir: &Path) {
+pub fn serve(file: &fs::File, dir: &Path, exe: &Path) {
     let mut core = None;
     while let Ok(req) = service::receive(file) {
-        if service::reply(file, dispatch(req, &mut core, dir)).is_err() {
+        let stop = matches!(req, Request::Stop);
+        if service::reply(file, dispatch(req, &mut core, dir, exe)).is_err() || stop {
             break;
         }
     }

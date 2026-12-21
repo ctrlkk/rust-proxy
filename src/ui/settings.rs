@@ -225,26 +225,25 @@ impl Settings {
             ui.strong("系统服务");
             let state=match status{
                 Status::Missing=>"未安装",Status::Stopped=>"已停止",Status::Running=>"运行中",
-                Status::Changing=>"正在切换",Status::Unknown=>"状态未知",Status::Legacy=>"旧版运行中，请更新"
+                Status::Changing=>"正在切换",Status::Unknown=>"状态未知",Status::Legacy=>"旧版，请更新"
             };
             let mode=if !running{"内核已停止"}else if via_service{"服务模式"}else{"本地模式"};
             let role=if platform::admin(){"管理员"}else{"普通用户"};
             ui.label(format!("服务：{state}    ·    {mode}    ·    客户端：{role}"));
-            ui.weak("服务随 Windows 启动，仅在客户端请求时运行内核。安装后当前账户无需以管理员身份运行客户端即可使用 TUN。");
+            ui.weak("仅使用 TUN 时按需启动服务，关闭 TUN 或退出客户端后停止。普通代理始终在本地运行。");
             ui.add_enabled_ui(!running&&!busy,|ui|{
                 ui.horizontal_wrapped(|ui|{
                     match status{
                         Status::Missing if ui.button("安装系统服务").clicked()=>action=Some(Maintenance::Install),
                         Status::Stopped|Status::Running|Status::Legacy=>{
                             if ui.button("更新服务").clicked(){action=Some(Maintenance::Upgrade)}
-                            if status!=Status::Legacy&&ui.button(if status==Status::Stopped{"启动服务"}else{"重启服务"}).clicked(){action=Some(Maintenance::Restart)}
                             if ui.button("卸载服务").clicked(){action=Some(Maintenance::Remove)}
                         }
                         _=>()
                     }
                 });
             });
-            ui.weak("维护前请先停止内核。安装、重启和卸载需要 Windows 管理员授权。");
+            ui.weak("安装版服务随客户端更新。手动维护前请停止内核，并授权管理员操作。");
             });card(ui).show(ui,|ui|{ui.set_width(ui.available_width());
             ui.strong("数据保存目录");
             let path = dir.display().to_string();

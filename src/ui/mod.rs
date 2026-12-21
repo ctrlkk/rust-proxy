@@ -276,7 +276,7 @@ impl App {
             window,
             saved_window: window,
             maximize_on_start: window.maximized,
-            service_status: service::status(),
+            service_status: service::Status::Unknown,
             service_checked: std::time::Instant::now(),
             strategy: p.strategy.clone(),
             strategy_msg: String::new(),
@@ -480,7 +480,7 @@ impl eframe::App for App {
             self.last_poll = Some(std::time::Instant::now());
         }
         self.proxies.poll(ctx);
-        if self.service_checked.elapsed() >= Duration::from_secs(2) {
+        if self.page == Page::Settings && self.service_checked.elapsed() >= Duration::from_secs(2) {
             self.service_status = service::status();
             self.service_checked = std::time::Instant::now();
         }

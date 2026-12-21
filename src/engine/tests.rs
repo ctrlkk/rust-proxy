@@ -219,6 +219,15 @@ fn loopback_traffic(proxy: bool) -> Result<()> {
     Ok(())
 }
 #[test]
+fn only_tun_consults_service_manager() -> Result<()> {
+    assert!(!needs_service(false, || panic!("unexpected SCM query"))?);
+    assert!(needs_service(true, || service::Status::Stopped)?);
+    assert!(needs_service(true, || service::Status::Running)?);
+    assert!(needs_service(true, || service::Status::Legacy).is_err());
+    Ok(())
+}
+
+#[test]
 fn stopped_switches_persist_without_touching_network() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().to_owned();
