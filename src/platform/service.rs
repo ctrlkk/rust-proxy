@@ -161,7 +161,7 @@ fn install_dir() -> Result<PathBuf> {
         Ok(path.join(NAME))
     }
 }
-fn owner_sid() -> Result<String> {
+pub(super) fn owner_sid() -> Result<String> {
     unsafe {
         let mut token = null_mut();
         ensure!(

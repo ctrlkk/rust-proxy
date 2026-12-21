@@ -285,6 +285,10 @@ impl Host {
 }
 
 pub(super) fn run() -> Result<()> {
+    let autostart = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--autostart");
+    let priority = autostart.then(platform::startup::boost_launch);
     if tray::reopen() {
         return Ok(());
     }
@@ -336,6 +340,10 @@ pub(super) fn run() -> Result<()> {
     });
     if host.state.switches.kernel {
         host.action(Action::Kernel(true));
+    }
+    drop(priority);
+    if autostart {
+        platform::startup::migrate_legacy();
     }
     tray::sync(host.dark, &host.state, host.busy);
     if !settings.silent_start || !icon {

@@ -190,7 +190,7 @@ impl Settings {
                         Err(e) => self.feedback = Some(Err(format!("启动项设置失败：{e}"))),
                     }
                 }
-                ui.weak("登录当前 Windows 账户时自动启动 Rust Proxy。");
+                ui.weak("登录当前 Windows 账户时通过计划任务高优先级启动，初始化后恢复普通优先级。");
                 if super::design::switch(ui,ui.id().with("silent"),"静默启动",&mut self.silent_start).changed() {
                     self.persist(ui.ctx(),dir);
                 }

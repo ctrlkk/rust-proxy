@@ -1,6 +1,6 @@
 [package]
 name = "rust-proxy"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Windows desktop proxy client built with Rust, egui and Mihomo"
 license = "GPL-3.0-only"
@@ -33,6 +33,7 @@ tree-sitter-javascript = "0.25"
 memmap2 = "0.9"
 raw-window-handle = "0.6"
 winreg = "0.55"
+windows = { version = "0.58", features = ["Win32_System_Com", "Win32_System_TaskScheduler"] }
 windows-service = "0.8"
 sha2 = "0.10"
 windows-sys = {version="0.59",features=["Win32_Graphics_Dwm","Win32_Graphics_Gdi","Win32_System_LibraryLoader","Win32_System_SystemInformation","Wdk_System_SystemServices","Win32_Networking_WinInet","Win32_UI_Shell","Win32_UI_Controls_Dialogs","Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging","Win32_System_JobObjects","Win32_Security","Win32_System_Threading","Win32_Foundation","Win32_Security_Authorization","Win32_System_Pipes","Win32_Storage_FileSystem","Win32_System_IO","Win32_System_Com","Win32_System_Registry"]}

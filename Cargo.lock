@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "rust-proxy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2254,6 +2254,7 @@ dependencies = [
  "tree-sitter-javascript",
  "ureq",
  "url",
+ "windows",
  "windows-service",
  "windows-sys 0.59.0",
  "winreg",
