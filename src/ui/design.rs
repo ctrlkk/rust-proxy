@@ -180,39 +180,13 @@ pub fn plane(p: &Painter, c: Pos2, size: f32, color: Color32) {
     }
 }
 pub fn app_icon() -> IconData {
-    let mut rgba = Vec::with_capacity(64 * 64 * 4);
-    for y in 0..64 {
-        for x in 0..64 {
-            let pt = vec2(x as f32 - 31.5, y as f32 - 31.5);
-            let corner = (pt.abs() - Vec2::splat(15.)).max(Vec2::ZERO);
-            let color = if corner.length() > 17. {
-                Color32::TRANSPARENT
-            } else if plane_pixel(pt / 43.) {
-                Color32::WHITE
-            } else {
-                rgb(0x008474)
-            };
-            rgba.extend_from_slice(&color.to_array());
-        }
-    }
-    IconData {
-        rgba,
-        width: 64,
-        height: 64,
-    }
-}
-fn plane_pixel(pt: Vec2) -> bool {
-    let tip = vec2(0.48, -0.46);
-    [
-        (vec2(-0.51, -0.09), vec2(-0.16, 0.08)),
-        (vec2(-0.08, 0.16), vec2(0.18, 0.49)),
-    ]
-    .into_iter()
-    .any(|(a, b)| {
-        let cross = |a: Vec2, b: Vec2| (b - a).rot90().dot(pt - a);
-        let sides = [cross(a, b), cross(b, tip), cross(tip, a)];
-        sides.iter().all(|v| *v >= 0.) || sides.iter().all(|v| *v <= 0.)
-    })
+    static ICON: std::sync::LazyLock<IconData> = std::sync::LazyLock::new(|| {
+        let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon-64.png"))
+            .expect("invalid app icon");
+        assert_eq!((icon.width, icon.height), (64, 64));
+        icon
+    });
+    ICON.clone()
 }
 pub enum Icon {
     Apps,

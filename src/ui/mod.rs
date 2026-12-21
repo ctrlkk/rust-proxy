@@ -4,6 +4,7 @@ mod app_proxy;
 mod dashboard;
 mod design;
 mod editor;
+mod maintenance;
 mod nodes;
 mod routing_ui;
 mod scripts;
@@ -22,6 +23,7 @@ use std::{
 };
 
 pub fn run() -> eframe::Result {
+    maintenance::entry();
     if tray::reopen() {
         return Ok(());
     }

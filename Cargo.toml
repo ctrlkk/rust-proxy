@@ -2,6 +2,13 @@
 name = "rust-proxy"
 version = "0.1.0"
 edition = "2024"
+description = "Windows desktop proxy client built with Rust, egui and Mihomo"
+license = "GPL-3.0-only"
+repository = "https://github.com/ctrlkk/rust-proxy"
+publish = false
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
 
 [dependencies]
 anyhow = "1"

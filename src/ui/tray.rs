@@ -114,6 +114,9 @@ fn marker() -> Vec<u16> {
         .collect()
 }
 pub fn reopen() -> bool {
+    notify_instance(false)
+}
+pub(super) fn notify_instance(exit: bool) -> bool {
     let key = marker();
     unsafe {
         let mut h = null_mut();
@@ -123,6 +126,9 @@ pub fn reopen() -> bool {
                 return false;
             }
             if !GetPropW(h, key.as_ptr()).is_null() {
+                if exit {
+                    return PostMessageW(h, EXIT, 0, 0) != 0;
+                }
                 return std::env::args_os()
                     .nth(1)
                     .is_some_and(|arg| arg == "--autostart")
@@ -240,8 +246,13 @@ fn icon(h: HWND, op: u32) -> bool {
         let (color, status) = v.appearance();
         let mut pixels = super::design::app_icon().rgba;
         for px in pixels.chunks_exact_mut(4) {
-            if px[3] != 0 && px[0] != 255 {
-                px[..3].copy_from_slice(&[color[2], color[1], color[0]]);
+            // Red is zero on teal and 255 on the white plane. Preserve
+            // antialiased edges while converting to premultiplied BGRA.
+            let white = u32::from(px[0]);
+            let alpha = u32::from(px[3]);
+            for (channel, base) in px[..3].iter_mut().zip(color.into_iter().rev()) {
+                let value = white * 255 + (255 - white) * u32::from(base);
+                *channel = ((value * alpha + 32512) / 65025) as u8;
             }
         }
         let owned = CreateIcon(

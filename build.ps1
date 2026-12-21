@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Check, [switch]$Package)
+param([switch]$Check, [switch]$Package, [switch]$Installer, [string]$Iscc)
 
 $ErrorActionPreference = 'Stop'
 function Invoke-Cargo {
@@ -30,11 +30,36 @@ try {
     $client = Join-Path $release 'rust-proxy.exe'
     if (!(Test-Path -LiteralPath $client -PathType Leaf)) { throw "Missing $client" }
     Write-Host "Ready: $client"
-    if ($Package) {
+    if ($Package -or $Installer) {
         $null = New-Item -ItemType Directory -Path '.\dist' -Force
-        $zip = '.\dist\RustProxy-windows-x64.zip'
-        Compress-Archive -LiteralPath @($client, $core, '.\README.md') -DestinationPath $zip -Force
-        Get-FileHash -LiteralPath $zip
+        $version = (Get-Item -LiteralPath $client).VersionInfo.ProductVersion
+        if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid EXE version: $version" }
+        $artifacts = @()
+    }
+    if ($Package) {
+        $zip = ".\dist\RustProxy-$version-windows-x64.zip"
+        Compress-Archive -LiteralPath @($client, $core, '.\README.md', '.\LICENSE', '.\docs') -DestinationPath $zip -Force
+        $artifacts += $zip
+    }
+    if ($Installer) {
+        if (!$Iscc) {
+            $Iscc = @(
+                (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+                "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+                "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+                "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+        }
+        if (!$Iscc) { throw 'Install Inno Setup 6.7 or specify -Iscc <path to ISCC.exe>.' }
+        & $Iscc /Qp "/DAppVersion=$version" '.\installer\setup.iss'
+        if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+        $artifacts += ".\dist\RustProxy-$version-setup-x64.exe"
+    }
+    if ($artifacts) {
+        $hashes = Get-FileHash -LiteralPath $artifacts -Algorithm SHA256
+        $hashes | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content '.\dist\SHA256SUMS.txt' -Encoding ascii
+        $hashes
     }
 } finally {
     Pop-Location

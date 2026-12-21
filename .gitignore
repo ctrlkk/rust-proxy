@@ -13,3 +13,14 @@
 /runtime-*.yaml
 /core.log
 /cache.db
+/app.lock
+/.env
+/.env.*
+!/.env.example
+/.idea/
+/.vs/
+*.pfx
+*.p12
+*.key
+*.pem
+__pycache__/
