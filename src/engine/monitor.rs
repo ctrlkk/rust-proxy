@@ -280,6 +280,7 @@ fn separate_feeds_and_preserve_live_connections() -> Result<()> {
         ],
     );
     assert_eq!(view.lock().unwrap().summary(&proxy(&a)).speed, [3, 1]);
+    assert_eq!(view.lock().unwrap().proxy_speed, Some([10, 5]));
     assert_eq!(
         view.lock()
             .unwrap()
@@ -390,6 +391,7 @@ pub enum Ranking<'a> {
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Display {
     pub global: Usage,
+    pub proxy_speed: Option<Bytes>,
     #[serde(with = "scope_list")]
     buckets: BTreeMap<Scope, Bucket>,
     pub record_domains: bool,
@@ -428,6 +430,13 @@ mod scope_list {
     }
 }
 impl Display {
+    fn clear_speeds(&mut self) {
+        self.global.speed = [0; 2];
+        self.proxy_speed = None;
+        for bucket in self.buckets.values_mut() {
+            bucket.usage.speed = [0; 2];
+        }
+    }
     pub fn has_domains(&self) -> bool {
         self.stored_domains || self.buckets.values().any(|b| !b.domains.is_empty())
     }
@@ -676,10 +685,7 @@ impl Meter {
         self.last = None;
         self.active.clear();
         let mut v = self.view.lock().unwrap();
-        v.global.speed = [0; 2];
-        for b in v.buckets.values_mut() {
-            b.usage.speed = [0; 2];
-        }
+        v.clear_speeds();
         v.count = 0;
         v.rows = Arc::default();
         v.sample_error.clear();
@@ -772,9 +778,13 @@ impl Meter {
         for key in deltas.keys() {
             v.buckets.entry(key.clone()).or_default();
         }
+        let mut proxy_speed = [0; 2];
         for (route, bucket) in &mut v.buckets {
             let sample = deltas.remove(route).unwrap_or_default();
             self.dirty |= bucket.usage.record(&day, sample.bytes, seconds, first);
+            if route.outbound == Outbound::Proxy {
+                add_bytes(&mut proxy_speed, bucket.usage.speed);
+            }
             for ((app, domain), bytes) in sample.domains {
                 let days = Arc::make_mut(&mut bucket.domains)
                     .entry(app)
@@ -788,6 +798,7 @@ impl Meter {
                 add_bytes(days.entry(day.clone()).or_default(), bytes);
             }
         }
+        v.proxy_speed = Some(proxy_speed);
         // Mihomo can reset counters independently on reload.
         let delta = std::array::from_fn(|i| total[i].checked_sub(old[i]).unwrap_or(total[i]));
         self.dirty |= v.global.record(&day, delta, seconds, first);
@@ -853,6 +864,9 @@ impl Meter {
             );
             let mut v = self.view.lock().unwrap();
             v.usage_error = rows.is_none();
+            if v.usage_error {
+                v.proxy_speed = None;
+            }
             v.legacy_service |= v.usage_error;
             v.count = data["count"].as_u64().unwrap_or_default() as usize;
             v.rows = Arc::new(data["rows"].take());
@@ -862,10 +876,7 @@ impl Meter {
         if let Err(e) = result {
             let mut v = self.view.lock().unwrap();
             v.sample_error = format!("读取连接和流量失败：{e}");
-            v.global.speed = [0; 2];
-            for b in v.buckets.values_mut() {
-                b.usage.speed = [0; 2];
-            }
+            v.clear_speeds();
             v.rows = Arc::default();
             v.count = 0;
         }

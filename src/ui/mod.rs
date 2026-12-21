@@ -375,8 +375,10 @@ impl eframe::App for App {
                     self.busy = true;
                     continue;
                 }
-                Ok(host::Reply::Speed(speed)) => {
-                    self.s.monitor.lock().unwrap().global.speed = speed;
+                Ok(host::Reply::Speed(speed, proxy_speed)) => {
+                    let mut view = self.s.monitor.lock().unwrap();
+                    view.global.speed = speed;
+                    view.proxy_speed = proxy_speed;
                     self.polling = false;
                     continue;
                 }

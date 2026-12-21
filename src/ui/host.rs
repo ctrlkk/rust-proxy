@@ -43,7 +43,7 @@ pub(super) enum Reply {
     Event(Box<Event>),
     Busy,
     Meter(Box<Display>),
-    Speed([u64; 2]),
+    Speed([u64; 2], Option<[u64; 2]>),
 }
 pub(super) enum Signal {
     Open,
@@ -261,7 +261,7 @@ impl Host {
                             }
                             self.reply(Reply::Meter(Box::new(view)));
                         } else {
-                            self.reply(Reply::Speed(v.global.speed));
+                            self.reply(Reply::Speed(v.global.speed, v.proxy_speed));
                         }
                     }
                 }
