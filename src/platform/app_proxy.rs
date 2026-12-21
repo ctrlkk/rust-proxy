@@ -1,4 +1,5 @@
 //! Per-tool settings are deliberately separate from HKCU and WinINet.
+mod claude;
 mod codex;
 #[cfg(test)]
 mod tests;
@@ -17,10 +18,19 @@ use winreg::{
 
 pub const NAMES: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
 pub const LOCAL: &str = "localhost,127.0.0.1,::1";
+fn required_file(path: &Path) -> Result<fs::Metadata> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("未安装（未找到 {}）", path.display())
+        }
+        result => Ok(result?),
+    }
+}
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Target {
     OpenCode,
     Codex,
+    ClaudeCode,
     Git,
     User,
 }
@@ -28,6 +38,8 @@ pub enum Target {
 pub struct Values {
     pub vars: [Option<String>; 4],
     expanded: [bool; 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_names: Option<[Option<String>; 4]>,
 }
 #[derive(Clone)]
 pub struct Status {
@@ -53,6 +65,7 @@ impl Target {
         match self {
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex",
+            Self::ClaudeCode => "Claude Code",
             Self::Git => "Git",
             Self::User => "用户环境变量",
         }
@@ -78,6 +91,7 @@ impl Target {
         match self {
             Self::User => Ok(PathBuf::from(r"HKCU\Environment")),
             Self::Codex => codex::path(),
+            Self::ClaudeCode => claude::path(),
             Self::OpenCode => tools::find("opencode.exe"),
             Self::Git => tools::find("git.exe"),
         }
@@ -86,6 +100,7 @@ impl Target {
         match self {
             Self::User => registry(&RegKey::predef(HKEY_CURRENT_USER).open_subkey("Environment")?),
             Self::Codex => codex::read(path),
+            Self::ClaudeCode => claude::read(path),
             _ => tools::read(self, path),
         }
     }
@@ -150,6 +165,7 @@ impl Target {
             crate::profile::save(&file, &record)?;
             let result = match self {
                 Self::Codex => codex::write(&path, &current, desired),
+                Self::ClaudeCode => claude::write(&path, &current, desired),
                 Self::User => write_user(&current, desired),
                 _ => tools::write(self, &path, &current, desired),
             };
@@ -226,13 +242,18 @@ impl Values {
     pub fn configured(&self, target: Target, address: &str, extra: &str) -> Result<Self> {
         let address = endpoint(address)?;
         let mut data = Self::default();
+        if target == Target::ClaudeCode {
+            data.claude_names.clone_from(&self.claude_names);
+        }
         for &i in target.keys() {
             if i == 3 {
                 let mut items = vec![];
                 for entry in self.vars[3]
                     .as_deref()
                     .unwrap_or("")
-                    .split(',')
+                    .split(|c: char| {
+                        c == ',' || (target == Target::ClaudeCode && c.is_ascii_whitespace())
+                    })
                     .chain(extra.split(','))
                     .chain(LOCAL.split(','))
                 {

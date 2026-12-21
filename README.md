@@ -137,7 +137,10 @@ IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
 | --- | --- | --- |
 | OpenCode | `opencode service` 管理的 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` | 变更会中断共享后台服务的当前请求，写入后启动服务。请先结束重要任务。独立模式和 CLI 进程自身的环境不在此范围内。 |
 | Codex | 桌面版后端与 CLI 共用的 `CODEX_HOME/.env`，默认 `%USERPROFILE%\.codex\.env`，只管理上述三个代理变量 | 完全退出并重开应用或命令行。不会代理不使用这份环境的桌面组件。 |
+| Claude Code | 用户级 `settings.json` 的 `env` 中的 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY`。默认 `%USERPROFILE%\.claude\settings.json`，支持 `CLAUDE_CONFIG_DIR` 指定绝对目录。文件不存在时显示「未安装」，不提供配置操作，也不会创建文件。 | 重启 Claude Code CLI 后用 `/status` 查看 Proxy。终端环境、项目配置或组织策略可能影响实际值。不会修改项目配置或 Claude Desktop 的系统代理。 |
 | Git | `git config --global` 的 `http.proxy`、`https.proxy`，针对 Git HTTP(S) 操作 | 新命令生效。Git 主要使用 `http.proxy`，同时保留已有工具常用的 `https.proxy` 写法。不改 SSH、仓库和 URL 专用配置。 |
+
+应用代理只管理已有配置。缺少 Codex 的 `.env`、Claude Code 的 `settings.json`、OpenCode 的 `~/.config/opencode/service.json`（支持 `XDG_CONFIG_HOME`）或 Git 全局配置时，对应应用显示「未安装」，不提供配置按钮。OpenCode 和 Git 还需能找到可执行文件。配置文件就绪后点击「刷新」重新检测。
 
 OpenCode 和 Git 通过本机的 `opencode.exe`、`git.exe` 执行固定参数命令，不需要额外的 CMD 脚本。应用页显示保存值，不保证覆盖独立启动参数和其他来源的环境变量。修改 Rust Proxy 端口后需要重新应用；彻底退出 Rust Proxy 前，建议先「恢复原值」或「清除」，否则这些应用仍会连接已停止的本地端口。
 

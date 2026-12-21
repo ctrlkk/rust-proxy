@@ -29,7 +29,62 @@ fn endpoint_and_scope() -> Result<()> {
     }
     Ok(())
 }
-const ALL_TARGETS: [Target; 4] = [Target::Git, Target::Codex, Target::OpenCode, Target::User];
+const ALL_TARGETS: [Target; 5] = [
+    Target::Git,
+    Target::Codex,
+    Target::ClaudeCode,
+    Target::OpenCode,
+    Target::User,
+];
+#[test]
+fn claude_requires_existing_settings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join(".claude");
+    let path = home.join("settings.json");
+    let empty = Values::default();
+    let proxy = empty.configured(Target::ClaudeCode, PROXY, "")?;
+    assert!(
+        claude::read(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("未安装")
+    );
+    assert!(claude::write(&path, &empty, &proxy).is_err());
+    assert!(!home.exists());
+    fs::create_dir(&home)?;
+    fs::write(&path, "{}")?;
+    let seen = claude::read(&path)?;
+    fs::remove_file(&path)?;
+    assert!(claude::write(&path, &seen, &proxy).is_err());
+    assert!(!path.exists());
+    Ok(())
+}
+#[test]
+fn claude_preserves_settings_and_rejects_ambiguous_edits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.json");
+    fs::write(&path, "{}")?;
+    let empty = claude::read(&path)?;
+    let proxy = empty.configured(Target::ClaudeCode, PROXY, "")?;
+    claude::write(&path, &empty, &proxy)?;
+    assert_eq!(claude::read(&path)?, proxy);
+    assert!(claude::write(&path, &empty, &proxy).is_err());
+    claude::write(&path, &proxy, &empty)?;
+    assert_eq!(fs::read_to_string(&path)?.trim(), "{}");
+    for invalid in [
+        r#"{"env":false}"#,
+        r#"{"env":{"HTTP_PROXY":null}}"#,
+        r#"{"env":{"http_proxy":"a","HTTP_PROXY":"b"}}"#,
+        r#"{"env":{},"env":{}}"#,
+        r#"{"env":{"NO_PROXY":"a","NO_PROXY":"b"}}"#,
+        "{",
+    ] {
+        fs::write(&path, invalid)?;
+        assert!(claude::write(&path, &empty, &proxy).is_err());
+        assert_eq!(fs::read_to_string(&path)?, invalid);
+    }
+    Ok(())
+}
 #[test]
 fn rollback_after_partial_failure() {
     let old = Values::default();
@@ -116,6 +171,8 @@ fn isolated_app_roundtrip() -> Result<()> {
             .env("RP_APP_TEST_CHILD", root.path())
             .env("GIT_CONFIG_GLOBAL", root.path().join("gitconfig"))
             .env("CODEX_HOME", root.path().join("codex"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("CLAUDE_CONFIG_DIR", root.path().join("claude"))
             .status()?;
         assert!(status.success());
         return Ok(());
@@ -126,14 +183,40 @@ fn isolated_app_roundtrip() -> Result<()> {
         root.join("gitconfig").as_os_str()
     );
     assert_eq!(codex::path()?, root.join("codex/.env"));
+    for target in [Target::Codex, Target::Git, Target::OpenCode] {
+        let err = target
+            .status(&root)
+            .err()
+            .context("缺少配置时不应允许配置代理")?;
+        assert!(err.to_string().contains("未安装"), "{err:#}");
+        assert!(!target.backup(&root).exists());
+    }
+    assert!(!root.join("gitconfig").exists());
+    assert!(!root.join("config/opencode/service.json").exists());
+    assert!(!root.join("codex").exists());
+    fs::create_dir(root.join("codex"))?;
+    fs::write(codex::path()?, "")?;
+    let claude_path = root.join("claude/settings.json");
+    assert_eq!(claude::path()?, claude_path);
+    fs::create_dir(root.join("claude"))?;
+    fs::write(
+        &claude_path,
+        r#"{"permissions":{"allow":["Read"]},"env":{"OTHER":"unchanged","https_proxy":"http://localhost:8888","NO_PROXY":"corp.example localhost"}}"#,
+    )?;
     fs::write(
         root.join("gitconfig"),
         "[http]\nproxy = http://127.0.0.1:7897\n[core]\neditor = example\n",
     )?;
-    for t in [Target::Git, Target::Codex] {
+    for t in [Target::Git, Target::Codex, Target::ClaudeCode] {
         let initial = t.status(&root)?;
         let desired = initial.values.configured(t, PROXY, "")?;
         t.change(&root, &initial, Change::Apply, &desired)?;
+        if t == Target::ClaudeCode {
+            assert_eq!(desired.label(3), "corp.example,localhost,127.0.0.1,::1");
+            assert!(!fs::read_to_string(t.backup(&root))?.contains("unchanged"));
+            let doc: serde_json::Value = serde_json::from_slice(&fs::read(&claude_path)?)?;
+            assert_eq!(doc["env"]["https_proxy"], PROXY);
+        }
         let now = t.status(&root)?;
         assert_eq!(now.values, desired);
         assert!(
@@ -146,7 +229,24 @@ fn isolated_app_roundtrip() -> Result<()> {
         t.change(&root, &cleared, Change::Restore, &initial.values)?;
         assert_eq!(t.status(&root)?.values, initial.values);
         assert!(!t.backup(&root).exists());
+        if matches!(t, Target::Codex | Target::Git) {
+            let config = if t == Target::Git {
+                root.join("gitconfig")
+            } else {
+                codex::path()?
+            };
+            let contents = fs::read(&config)?;
+            fs::remove_file(&config)?;
+            assert!(t.change(&root, &initial, Change::Apply, &desired).is_err());
+            assert!(!config.exists());
+            assert!(!t.backup(&root).exists());
+            fs::write(config, contents)?;
+        }
     }
     assert!(fs::read_to_string(root.join("gitconfig"))?.contains("editor = example"));
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(claude_path)?)?;
+    assert_eq!(doc["env"]["OTHER"], "unchanged");
+    assert_eq!(doc["env"]["https_proxy"], "http://localhost:8888");
+    assert_eq!(doc["permissions"]["allow"][0], "Read");
     Ok(())
 }

@@ -10,10 +10,7 @@ pub(super) fn path() -> Result<PathBuf> {
     Ok(home.join(".env"))
 }
 fn source(path: &Path) -> Result<String> {
-    if !path.try_exists()? {
-        return Ok(String::new());
-    }
-    let meta = fs::symlink_metadata(path)?;
+    let meta = required_file(path)?;
     ensure!(
         meta.is_file() && meta.len() <= 2 * 1024 * 1024,
         "Codex .env 不是普通文件或过大"
@@ -104,7 +101,6 @@ pub(super) fn write(path: &Path, old: &Values, new: &Values) -> Result<()> {
         "Codex 配置变化或校验失败，请刷新"
     );
     let dir = path.parent().context("Codex 目录无效")?;
-    fs::create_dir_all(dir)?;
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     f.write_all(after.as_bytes())?;
     f.as_file().sync_all()?;

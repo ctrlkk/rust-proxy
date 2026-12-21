@@ -3,7 +3,13 @@ use crate::platform::app_proxy::{Change, NAMES, Status, Target, Values};
 use eframe::egui::*;
 use std::{path::Path, thread::JoinHandle};
 
-const ALL: [Target; 4] = [Target::OpenCode, Target::Codex, Target::Git, Target::User];
+const ALL: [Target; 5] = [
+    Target::OpenCode,
+    Target::Codex,
+    Target::ClaudeCode,
+    Target::Git,
+    Target::User,
+];
 type Read = Result<Status, String>;
 struct Output {
     list: Vec<(Target, Read)>,
@@ -47,7 +53,7 @@ impl Address {
 }
 #[derive(Default)]
 pub(super) struct Panel {
-    data: [Option<Read>; 4],
+    data: [Option<Read>; ALL.len()],
     worker: Option<JoinHandle<Output>>,
     confirm: Option<Confirm>,
     notice: [Option<Result<String, String>>; 2],
@@ -66,6 +72,9 @@ fn hint(t: Target) -> &'static str {
             "更改服务变量会中断当前请求并重新启动 OpenCode 后台服务，不修改 CLI 终端环境。"
         }
         Target::Codex => "桌面版与 CLI 共用 Codex 后端的 .env。请完全退出并重新打开 Codex。",
+        Target::ClaudeCode => {
+            "仅修改 Claude Code 用户设置中的代理变量。重启 Claude Code CLI 后可用 /status 核对代理。"
+        }
         Target::Git => "仅修改 Git 全局 HTTP(S) 配置。SSH、仓库及特定网址的单独配置不变。",
         Target::User => "影响读取代理环境变量的所有新进程。请重开终端及相关软件；系统级变量只读。",
     }
@@ -129,7 +138,8 @@ impl Panel {
         {
             self.confirm = None;
         }
-        if self.data[if user { 3 } else { 0 }].is_none() {
+        let first = if user { Target::User } else { Target::OpenCode };
+        if self.data[first as usize].is_none() {
             self.start(dir, user, None);
         }
         ScrollArea::vertical().show(ui,|ui|{

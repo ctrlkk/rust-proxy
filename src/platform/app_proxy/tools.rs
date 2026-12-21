@@ -21,15 +21,49 @@ pub(super) fn find(name: &str) -> Result<PathBuf> {
     candidates
         .into_iter()
         .find(|p| p.is_file())
-        .with_context(|| format!("未找到 {name}，请检查 PATH"))
+        .with_context(|| format!("未安装（未找到 {name}，请检查 PATH）"))
+}
+
+fn check_config(target: Target, path: &Path) -> Result<()> {
+    match target {
+        Target::OpenCode => {
+            let dir = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".config"))
+                })
+                .context("无法定位 OpenCode 设置目录")?;
+            ensure!(dir.is_absolute(), "XDG_CONFIG_HOME 必须是绝对路径");
+            let config = dir.join("opencode/service.json");
+            ensure!(
+                required_file(&config)?.is_file(),
+                "OpenCode 服务配置不是普通文件"
+            );
+        }
+        Target::Git => {
+            // Let Git resolve HOME, XDG_CONFIG_HOME and GIT_CONFIG_GLOBAL.
+            // --get-all alone cannot distinguish a missing file from an unset key.
+            run(
+                path,
+                &["config", "--global", "--list", "--name-only"],
+                false,
+                false,
+            )
+            .context("未安装或无法读取 Git 全局配置，请检查配置文件")?;
+        }
+        _ => bail!("不支持的应用"),
+    }
+    Ok(())
 }
 // Use fixed argument vectors, never cmd.exe, and don't forward stderr or
 // unrelated service configuration to the UI.
 fn run(path: &Path, args: &[&str], starting: bool, missing_ok: bool) -> Result<String> {
     let mut cmd = Command::new(path);
+    let discard = starting || args.contains(&"--name-only");
     cmd.args(args)
         .stdin(Stdio::null())
-        .stdout(if starting {
+        .stdout(if discard {
             Stdio::null()
         } else {
             Stdio::piped()
@@ -84,6 +118,7 @@ fn run(path: &Path, args: &[&str], starting: bool, missing_ok: bool) -> Result<S
         .into())
 }
 pub(super) fn read(target: Target, path: &Path) -> Result<Values> {
+    check_config(target, path)?;
     let mut values = Values::default();
     for &i in target.keys() {
         let key = target.key(i);
@@ -123,6 +158,7 @@ fn set(target: Target, path: &Path, i: usize, values: &Values) -> Result<()> {
     Ok(())
 }
 pub(super) fn write(target: Target, path: &Path, old: &Values, new: &Values) -> Result<()> {
+    check_config(target, path)?;
     let set_key = |i, v: &Values| set(target, path, i, v);
     let result = transaction(target, old, new, set_key);
     if target == Target::OpenCode {
