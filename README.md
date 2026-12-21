@@ -28,10 +28,13 @@ TUN 会更改路由和 DNS，可能影响 VPN 或远程连接。按需在「设�
 
 ## 检查与打包
 
+[Windows CI](https://github.com/ctrlkk/rust-proxy/actions/workflows/ci.yml) 在推送到 `main`、向 `main` 提交 PR 或手动选择 **Run workflow** 时运行。使用 Windows Server 2025、Rust 1.95.0 和 Inno Setup 6.7.3，执行下方完整检查和打包。真实内核测试使用本机回环地址，不需要私人订阅。成功后可从运行详情页的 **Artifacts** 下载便携版、安装包和校验文件，保留 7 天，不自动发布 Release。
+
 ```powershell
 .\build.ps1 -Check                # 格式、Clippy、测试及构建
 .\build.ps1 -Package              # 便携版 ZIP
 .\build.ps1 -Package -Installer   # 同时生成 ZIP 和安装包，需 Inno Setup 6.7
+.\build.ps1 -Check -Package -Installer  # 与 CI 相同的检查、测试和打包
 ```
 
 产物和 `SHA256SUMS.txt` 位于 `dist/`。安装版和便携版共用 `%LOCALAPPDATA%\RustProxy`。请勿将订阅、配置备份、日志或签名证书提交到仓库。详见[构建说明](docs/guide.md#开发)和[源码导航](docs/guide.md#源码导航)。
