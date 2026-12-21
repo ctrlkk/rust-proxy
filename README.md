@@ -28,7 +28,18 @@ TUN 会更改路由和 DNS，可能影响 VPN 或远程连接。按需在「设�
 
 ## 检查与打包
 
-[Windows CI](https://github.com/ctrlkk/rust-proxy/actions/workflows/ci.yml) 在推送到 `main`、向 `main` 提交 PR 或手动选择 **Run workflow** 时运行。使用 Windows Server 2025、Rust 1.95.0 和 Inno Setup 6.7.3，执行下方完整检查和打包。真实内核测试使用本机回环地址，不需要私人订阅。成功后可从运行详情页的 **Artifacts** 下载便携版、安装包和校验文件，保留 7 天，不自动发布 Release。
+日常推送和 PR 不触发 CI。需要云端打包时，在 [Windows CI](https://github.com/ctrlkk/rust-proxy/actions/workflows/ci.yml) 选择 **Run workflow**。成功后从运行详情页的 **Artifacts** 下载便携版、安装包和校验文件，保留 7 天。手动运行不会发布 Release。
+
+发布时先提交并推送版本变更，确保 `Cargo.toml` 和 `Cargo.lock` 已同步。以下示例适用于 `version = "0.1.0"`：
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+只有推送 `v主.次.修订` 格式的数字标签时才走发布流程。流水线核对版本，完成测试、打包和 SHA256 校验后，自动创建 [GitHub Release](https://github.com/ctrlkk/rust-proxy/releases)，附带更新说明和三个文件。
+
+本地检查与打包：
 
 ```powershell
 .\build.ps1 -Check                # 格式、Clippy、测试及构建
