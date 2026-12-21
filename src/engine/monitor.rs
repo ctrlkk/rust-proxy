@@ -187,7 +187,7 @@ fn separate_feeds_and_preserve_live_connections() -> Result<()> {
     let mut p = Profile::default();
     for name in ["A", "B"] {
         p.change(Change::Edit(None, name.into(), format!("https://example.org/{name}")),
-            |_| Ok("proxies: [{name: HK, type: http}, {name: local, type: direct}]\nproxy-providers: {pool: {type: http}}".into()), |_| Ok(()))?;
+            |_| Ok(crate::subscriptions::Download{body:"proxies: [{name: HK, type: http}, {name: local, type: direct}]\nproxy-providers: {pool: {type: http}}".into(),plan:Default::default()}), |_| Ok(()))?;
     }
     p.change(Change::Toggle(1), |_| unreachable!(), |_| unreachable!())?;
     let a = p.subscriptions[0].traffic_id();

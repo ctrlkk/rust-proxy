@@ -1,4 +1,5 @@
 //! Local controller HTTP client defaults and subscription downloads.
+use crate::subscriptions::{Download, Plan};
 use anyhow::{Result, bail, ensure};
 use std::{io::Read, time::Duration};
 
@@ -9,7 +10,7 @@ pub(super) fn agent(seconds: u64) -> ureq::Agent {
         .timeout(Duration::from_secs(seconds))
         .build()
 }
-pub(super) fn download(input: &str) -> Result<String> {
+pub(super) fn download(input: &str) -> Result<Download> {
     let url = url::Url::parse(input)?;
     ensure!(
         url.scheme() == "https"
@@ -18,16 +19,16 @@ pub(super) fn download(input: &str) -> Result<String> {
         "请使用 HTTPS 订阅"
     );
     // Some subscription services only recognize the Clash family name.
-    let body = fetch_profile(input, "Clash.Meta/1.19.35")?;
-    if is_profile(&body) {
-        return Ok(body);
+    let data = fetch_profile(input, "Clash.Meta/1.19.35")?;
+    if is_profile(&data.body) {
+        return Ok(data);
     }
     if let Ok(other) = fetch_profile(input, "mihomo/1.19.35")
-        && is_profile(&other)
+        && is_profile(&other.body)
     {
         return Ok(other);
     }
-    let text = body.trim();
+    let text = data.body.trim();
     if text.starts_with('<') {
         bail!("订阅返回网页，请使用 Clash / Mihomo 订阅直链")
     }
@@ -44,14 +45,14 @@ pub(super) fn download(input: &str) -> Result<String> {
     {
         bail!("可能是通用节点链接或 Base64 订阅，请选择 Clash / Mihomo 格式")
     }
-    Ok(body)
+    Ok(data)
 }
 fn is_profile(s: &str) -> bool {
     serde_yaml::from_str::<serde_yaml::Value>(s).is_ok_and(|v| {
         v.get("proxies").is_some() || v.get("proxy-providers").is_some() || v.get("<<").is_some()
     })
 }
-fn fetch_profile(input: &str, ua: &str) -> Result<String> {
+fn fetch_profile(input: &str, ua: &str) -> Result<Download> {
     let response = agent(30)
         .get(input)
         .set("User-Agent", ua)
@@ -68,11 +69,15 @@ fn fetch_profile(input: &str, ua: &str) -> Result<String> {
         "订阅需要直接下载地址，HTTP {}",
         response.status()
     );
+    let plan = Plan::from_headers(
+        response.header("Subscription-Userinfo"),
+        response.header("Profile-Update-Interval"),
+    );
     let mut data = String::new();
     response
         .into_reader()
         .take(8_388_609)
         .read_to_string(&mut data)?;
     ensure!(data.len() <= 8_388_608, "订阅超过 8 MiB");
-    Ok(data)
+    Ok(Download { body: data, plan })
 }

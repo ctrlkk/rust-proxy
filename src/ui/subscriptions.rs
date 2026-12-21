@@ -1,7 +1,128 @@
-use super::design::{badge, card, primary};
-use crate::subscriptions::{Change, Feed};
+use super::{
+    activity::size,
+    design::{accent, badge, card, primary},
+};
+use crate::subscriptions::{Change, Feed, Plan};
+use chrono::{DateTime, Local, NaiveDate};
 use eframe::egui;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn expiry(plan: &Plan, now: DateTime<Local>) -> Option<(String, bool)> {
+    if let Some(end) = plan.expire.and_then(|t| DateTime::from_timestamp(t, 0)) {
+        let end = end.with_timezone(&Local);
+        let left = end.timestamp() - now.timestamp();
+        let status = match left {
+            ..=0 => "已到期".to_owned(),
+            1..=86399 => "不足 1 天".to_owned(),
+            _ => format!("剩余 {} 天", left / 86400),
+        };
+        return Some((
+            format!("到期 {} · {status}", end.format("%Y-%m-%d %H:%M")),
+            left <= 7 * 86400,
+        ));
+    }
+    let label = plan.expiry_label.as_ref()?;
+    if let Ok(date) = NaiveDate::parse_from_str(label, "%Y-%m-%d") {
+        let days = (date - now.date_naive()).num_days();
+        let status = match days {
+            ..=-1 => "已到期".into(),
+            0 => "今日到期".into(),
+            _ => format!("剩余 {days} 天"),
+        };
+        Some((format!("到期 {date} · {status}"), days <= 7))
+    } else {
+        Some((label.clone(), false))
+    }
+}
+
+#[test]
+fn expiry_status() {
+    let now = Local::now();
+    let mut plan = Plan {
+        expire: Some(now.timestamp() + 3600),
+        ..Default::default()
+    };
+    assert!(expiry(&plan, now).unwrap().0.contains("不足 1 天"));
+    plan.expire = Some(now.timestamp() - 1);
+    assert!(expiry(&plan, now).unwrap().0.contains("已到期"));
+    plan.expire = None;
+    plan.expiry_label = Some(now.date_naive().to_string());
+    assert!(expiry(&plan, now).unwrap().0.contains("今日到期"));
+}
+
+fn plan_info(ui: &mut egui::Ui, feed: &Feed) {
+    let empty = Plan::default();
+    let plan = feed.plan.as_ref().unwrap_or(&empty);
+    let normal = accent(ui.visuals().dark_mode);
+    let warn = ui.visuals().warn_fg_color;
+    let ratio = plan
+        .used()
+        .zip(plan.total.filter(|&n| n > 0))
+        .map(|(used, total)| used as f64 / total as f64);
+    let color = if ratio.is_some_and(|p| p >= 0.9) {
+        warn
+    } else {
+        normal
+    };
+    ui.horizontal_wrapped(|ui| {
+        if let Some(remaining) = plan.remaining() {
+            ui.colored_label(
+                color,
+                egui::RichText::new(format!("剩余 {}", size(remaining))).strong(),
+            );
+        } else if let Some(left) = &plan.remaining_label {
+            ui.colored_label(normal, format!("剩余 {left}"))
+                .on_hover_text("来自订阅节点名称");
+        } else {
+            ui.weak("剩余 —");
+        }
+        let amount = |n: Option<u64>| n.map(size).unwrap_or_else(|| "—".into());
+        if plan.used().is_none() && plan.total.is_none() {
+            ui.weak("已用 — / 总量 —");
+        } else {
+            ui.label(format!(
+                "已用 {} / 总量 {}",
+                amount(plan.used()),
+                amount(plan.total)
+            ));
+        }
+        if let Some(p) = ratio {
+            ui.label(format!("{:.1}%", p * 100.));
+        }
+        if let Some((text, soon)) = expiry(plan, Local::now()) {
+            ui.colored_label(
+                if soon {
+                    warn
+                } else {
+                    ui.visuals().text_color()
+                },
+                text,
+            );
+        } else {
+            ui.weak("到期 —");
+        }
+    });
+    if let Some(p) = ratio {
+        ui.add(
+            egui::ProgressBar::new(p.min(1.) as f32)
+                .desired_height(5.)
+                .fill(color),
+        );
+    }
+    if plan.upload.is_some() || plan.download.is_some() || plan.interval_hours.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(n) = plan.download {
+                ui.weak(format!("↓ 下载 {}", size(n)));
+            }
+            if let Some(n) = plan.upload {
+                ui.weak(format!("↑ 上传 {}", size(n)));
+            }
+            if let Some(h) = plan.interval_hours {
+                ui.weak(format!("建议每 {h} 小时更新"));
+            }
+        });
+    }
+}
 
 #[derive(Default)]
 pub struct Editor {
@@ -37,7 +158,6 @@ impl Editor {
                 ui.label("订阅地址");
                 let address = ui.add(
                     super::design::input(&mut self.url)
-                        .password(true)
                         .hint_text("Clash / Mihomo 订阅链接 https://…")
                         .desired_width(f32::INFINITY),
                 );
@@ -70,7 +190,7 @@ impl Editor {
                             self.url.trim().into(),
                         ));
                     }
-                    ui.weak("仅导入可信来源。地址和节点凭据以明文保存在本机。");
+                    ui.weak("地址明文显示，截图时请注意遮挡。地址和节点凭据以明文保存在本机。");
                 });
             });
         }
@@ -133,6 +253,8 @@ impl Editor {
                             });
                         }
                     });
+                    plan_info(ui, f);
+                    ui.add_space(3.);
                     ui.horizontal_wrapped(|ui| {
                         if i != 0 {
                             if ui

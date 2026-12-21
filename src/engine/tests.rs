@@ -275,13 +275,18 @@ fn subscription_agents() -> Result<()> {
                 } else {
                     "c3M6Ly90ZXN0"
                 };
-                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+                let total = if valid { 100 } else { 500 };
+                write!(stream,"HTTP/1.1 200 OK\r\nsubscription-userinfo: upload=10; download=25; total={total}; expire=1798675200\r\nProfile-Update-Interval: 24\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
                 if valid {
                     break;
                 }
             }
         });
-        assert!(download(&format!("http://{addr}/"))?.starts_with("proxies:"));
+        let data = download(&format!("http://{addr}/"))?;
+        assert!(data.body.starts_with("proxies:"));
+        assert_eq!(data.plan.remaining(), Some(65));
+        assert_eq!(data.plan.expire, Some(1798675200));
+        assert_eq!(data.plan.interval_hours, Some(24));
         server.join().unwrap();
     }
     Ok(())
@@ -293,7 +298,7 @@ fn live_profile() -> Result<()> {
         return Ok(());
     };
     let p = Profile {
-        source: download(&url)?,
+        source: download(&url)?.body,
         ..Default::default()
     };
     let cfg = p
@@ -509,7 +514,12 @@ fn failed_batch_keeps_saved_feeds() -> Result<()> {
     ] {
         p.change(
             Change::Edit(None, name.into(), url),
-            |_| Ok("proxies: [{name: old, type: direct}]".into()),
+            |_| {
+                Ok(crate::subscriptions::Download {
+                    body: "proxies: [{name: old, type: direct}]".into(),
+                    plan: Default::default(),
+                })
+            },
             |_| Ok(()),
         )?;
     }
@@ -616,7 +626,7 @@ fn real_core() -> Result<()> {
     let exe = crate::test_core();
     let (url,server)=serve("proxies: [{name: local, type: direct}]\nproxy-groups: [{name: '策略 A', type: select, proxies: [REJECT, local]}]\nrules: ['MATCH,策略 A']".into());
     let p = Profile {
-        source: download(&url)?,
+        source: download(&url)?.body,
         url,
         ..Default::default()
     };

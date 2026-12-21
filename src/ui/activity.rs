@@ -24,7 +24,7 @@ pub(super) struct Panel {
     confirm_retention: Option<u32>,
     rank_cache: monitor::RankCache,
 }
-fn size(n: u64) -> String {
+pub(super) fn size(n: u64) -> String {
     let mut value = n as f64;
     for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] {
         if value < 1024. {
